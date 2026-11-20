@@ -1,0 +1,44 @@
+# ralph.yml — GridForge Studio V2 Autonomous Build Configuration
+cli:
+  backend: "custom"
+  command: "/Users/space/agy-bin/agy"
+  args:
+    - "--dangerously-skip-permissions"
+    - "--model"
+    - "gemini-3.8-flash-high"
+    - "--print"
+
+event_loop:
+  prompt_file: "PROMPT.md"
+  completion_promise: "LOOP_COMPLETE"
+  max_iterations: 220
+  max_runtime_seconds: 43200 # 12 hours
+
+git:
+  checkpoint_interval: 1
+  auto_commit: true
+
+backpressure:
+  enabled: true
+  commands:
+    - "npm run typecheck"
+    - "npm run lint"
+    - "npm run test"
+    - "npm run build"
+
+hats:
+  architect:
+    name: "Architect"
+    description: "Validates Prisma database schemas, API contracts, queue states, and module boundaries before coding."
+    triggers: ["task.selected"]
+    publishes: ["architecture.verified"]
+  builder:
+    name: "Builder"
+    description: "Implements full-stack Next.js 15 / TypeScript / Prisma / AI / WebGL / Media pipelines with zero stubs or placeholders."
+    triggers: ["architecture.verified", "review.rejected"]
+    publishes: ["implementation.ready"]
+  verifier:
+    name: "Verifier"
+    description: "Runs typecheck, lint, unit/integration tests, and audits against all spec files for 100% completeness."
+    triggers: ["implementation.ready"]
+    publishes: ["task.completed", "review.rejected"]
