@@ -1,0 +1,11 @@
+node_modules
+.next
+dist
+build
+.ralph/*
+!.ralph/specs
+!.ralph/specs/**
+.env
+.env.local
+.DS_Store
+*.tsbuildinfo
