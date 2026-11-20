@@ -1,0 +1,202 @@
+import { prisma } from "../prisma";
+
+export interface CreateFrameData {
+  frameIndex: number;
+  gridCoordinate: string;
+  isAnchorReference?: boolean;
+  approvalStatus?: string;
+  shotType: string;
+  lensAndCamera: string;
+  focalLengthMm?: number;
+  aperture?: string;
+  cameraAzimuthDeg?: number;
+  cameraElevationDeg?: number;
+  seed?: number | null;
+  safeZoneNotes: string;
+  animaticMotionCue: string;
+  videoHandoffTags?: string | string[];
+  directorNote: string;
+  generationPrompt: string;
+  imageUrl: string;
+  previousImageUrl?: string | null;
+  depthMapUrl?: string | null;
+  cutoutImageUrl?: string | null;
+  width: number;
+  height: number;
+  version?: number;
+}
+
+export interface CreateGridInput {
+  projectId: string;
+  userPrompt: string;
+  parentGridId?: string | null;
+  branchedFromSlot?: number | null;
+  referenceImageUrl?: string | null;
+  anchorSlot?: number;
+  workflowPreset?: string;
+  customPresetId?: string | null;
+  colorLut?: string;
+  customLutUrl?: string | null;
+  aspectRatio?: string;
+  assetTokenIds?: string[] | string;
+  globalStyleJson: string;
+  compositeGridUrl?: string | null;
+  status?: string;
+  frames?: CreateFrameData[];
+}
+
+const DEFAULT_COORDINATES = [
+  "(0,0)", "(0,1)", "(0,2)",
+  "(1,0)", "(1,1)", "(1,2)",
+  "(2,0)", "(2,1)", "(2,2)",
+];
+
+export const gridWithRelationsInclude = {
+  frames: {
+    orderBy: { frameIndex: "asc" as const },
+    include: {
+      upscales: true,
+      comments: {
+        orderBy: { createdAt: "asc" as const },
+      },
+    },
+  },
+  parentGrid: true,
+  childGrids: {
+    orderBy: { createdAt: "asc" as const },
+  },
+  history: {
+    orderBy: { createdAt: "desc" as const },
+    take: 20,
+  },
+  project: true,
+};
+
+export async function createGrid(data: CreateGridInput) {
+  const assetTokens = Array.isArray(data.assetTokenIds)
+    ? JSON.stringify(data.assetTokenIds)
+    : data.assetTokenIds ?? "[]";
+
+  const framesToCreate = data.frames && data.frames.length > 0
+    ? data.frames.map((frame, idx) => ({
+        frameIndex: frame.frameIndex ?? idx + 1,
+        gridCoordinate: frame.gridCoordinate ?? DEFAULT_COORDINATES[idx] ?? `(${Math.floor(idx / 3)},${idx % 3})`,
+        isAnchorReference: frame.isAnchorReference ?? (frame.frameIndex === (data.anchorSlot ?? 5)),
+        approvalStatus: frame.approvalStatus ?? "pending",
+        shotType: frame.shotType,
+        lensAndCamera: frame.lensAndCamera,
+        focalLengthMm: frame.focalLengthMm ?? 50,
+        aperture: frame.aperture ?? "f/2.8",
+        cameraAzimuthDeg: frame.cameraAzimuthDeg ?? 0,
+        cameraElevationDeg: frame.cameraElevationDeg ?? 0,
+        seed: frame.seed ?? null,
+        safeZoneNotes: frame.safeZoneNotes,
+        animaticMotionCue: frame.animaticMotionCue,
+        videoHandoffTags: Array.isArray(frame.videoHandoffTags)
+          ? JSON.stringify(frame.videoHandoffTags)
+          : frame.videoHandoffTags ?? "[]",
+        directorNote: frame.directorNote,
+        generationPrompt: frame.generationPrompt,
+        imageUrl: frame.imageUrl,
+        previousImageUrl: frame.previousImageUrl ?? null,
+        depthMapUrl: frame.depthMapUrl ?? null,
+        cutoutImageUrl: frame.cutoutImageUrl ?? null,
+        width: frame.width,
+        height: frame.height,
+        version: frame.version ?? 1,
+      }))
+    : undefined;
+
+  return prisma.gridGeneration.create({
+    data: {
+      projectId: data.projectId,
+      parentGridId: data.parentGridId ?? null,
+      branchedFromSlot: data.branchedFromSlot ?? null,
+      userPrompt: data.userPrompt,
+      referenceImageUrl: data.referenceImageUrl ?? null,
+      anchorSlot: data.anchorSlot ?? 5,
+      workflowPreset: data.workflowPreset ?? "cinematic_default",
+      customPresetId: data.customPresetId ?? null,
+      colorLut: data.colorLut ?? "Natural",
+      customLutUrl: data.customLutUrl ?? null,
+      aspectRatio: data.aspectRatio ?? "16:9",
+      assetTokenIds: assetTokens,
+      globalStyleJson: data.globalStyleJson,
+      compositeGridUrl: data.compositeGridUrl ?? null,
+      status: data.status ?? "completed",
+      ...(framesToCreate
+        ? {
+            frames: {
+              create: framesToCreate,
+            },
+          }
+        : {}),
+    },
+    include: {
+      frames: {
+        orderBy: { frameIndex: "asc" },
+      },
+    },
+  });
+}
+
+export async function getGridById(id: string) {
+  return prisma.gridGeneration.findUnique({
+    where: { id },
+    include: gridWithRelationsInclude,
+  });
+}
+
+export async function listGridsByProject(projectId: string) {
+  return prisma.gridGeneration.findMany({
+    where: { projectId },
+    orderBy: { createdAt: "desc" },
+    include: {
+      frames: {
+        orderBy: { frameIndex: "asc" },
+      },
+      childGrids: true,
+      _count: {
+        select: {
+          frames: true,
+          history: true,
+        },
+      },
+    },
+  });
+}
+
+export async function updateGridStatus(id: string, status: string, compositeGridUrl?: string) {
+  return prisma.gridGeneration.update({
+    where: { id },
+    data: {
+      status,
+      ...(compositeGridUrl !== undefined ? { compositeGridUrl } : {}),
+    },
+  });
+}
+
+export async function updateGridCompositeUrl(id: string, compositeGridUrl: string) {
+  return prisma.gridGeneration.update({
+    where: { id },
+    data: { compositeGridUrl },
+  });
+}
+
+export async function branchGrid(
+  parentGridId: string,
+  branchedFromSlot: number,
+  data: Omit<CreateGridInput, "parentGridId" | "branchedFromSlot">
+) {
+  return createGrid({
+    ...data,
+    parentGridId,
+    branchedFromSlot,
+  });
+}
+
+export async function deleteGrid(id: string) {
+  return prisma.gridGeneration.delete({
+    where: { id },
+  });
+}

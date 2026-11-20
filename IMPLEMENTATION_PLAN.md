@@ -2,7 +2,7 @@
 
 ## Phase 1: Foundation, Expanded Database Schema & Media Engine
 - [x] **1.1 Project Bootstrap & Full Dependency Suite:** Initialize Next.js 15 TypeScript app, Tailwind v4, ESLint, Vitest, Playwright, `three`, `@types/three`, `sharp`, `pdf-lib`, `fluent-ffmpeg`, `@ffmpeg-installer/ffmpeg`, `zod`, `zustand`, `@tanstack/react-query`, `@aws-sdk/client-s3`, `archiver`. Configure `package.json` scripts (`typecheck`, `lint`, `test`, `build`).
-- [ ] **1.2 Prisma Schema & Repository Layer (V2):** Implement `prisma/schema.prisma` (`Project`, `GridGeneration`, `GridFrame`, `GridActionHistory`, `UpscaledAsset`, `VideoTransition`, `AssetLockerItem`, `CustomWorkflowPreset`, `ShareLink`, `FrameComment`, `ProviderUsageLog`) per `.ralph/specs/01-architecture-and-schema.md`. Generate Prisma client and write repository helpers + tests.
+- [x] **1.2 Prisma Schema & Repository Layer (V2):** Implement `prisma/schema.prisma` (`Project`, `GridGeneration`, `GridFrame`, `GridActionHistory`, `UpscaledAsset`, `VideoTransition`, `AssetLockerItem`, `CustomWorkflowPreset`, `ShareLink`, `FrameComment`, `ProviderUsageLog`) per `.ralph/specs/01-architecture-and-schema.md`. Generate Prisma client and write repository helpers + tests.
 - [ ] **1.3 Unified Storage & Sharp Media Processor (`.cube` LUTs + EXIF + Contact Sheet):** Implement `src/lib/storage/media-store.ts` (local + S3) and `src/lib/media/image-processor.ts` (3×3 slicing, compositor with slate header, real `.cube` 3D LUT parser/applier, EXIF/IPTC prompt metadata injector).
 
 ## Phase 2: Verbatim AI Director Engines & Multi-Provider Failover
@@ -53,3 +53,4 @@
 ## Execution Log
 - Initialized GridForge Studio V2 master plan incorporating all 30 platform upgrades.
 - Task 1.1 completed: Initialized Next.js 15 App Router project with TypeScript strict mode, Tailwind CSS v4, and complete dependency suite (`three`, `sharp`, `pdf-lib`, `fluent-ffmpeg`, `@ffmpeg-installer/ffmpeg`, `zod`, `zustand`, `@tanstack/react-query`, `@aws-sdk/client-s3`, `archiver`, `@prisma/client`). Verified all 4 backpressure checks (`typecheck`, `lint`, `test`, `build`) exit with code 0.
+- Task 1.2 completed: Implemented prisma/schema.prisma with all 11 models per spec (Project, GridGeneration, GridFrame, GridActionHistory, UpscaledAsset, VideoTransition, AssetLockerItem, CustomWorkflowPreset, ShareLink, FrameComment, ProviderUsageLog). Generated Prisma client, configured portable SQLite dev/test & PostgreSQL prod compatibility, built type-safe repository layer across all entities, and added 14 Vitest unit tests (24/24 passing across project). All 4 backpressure checks (typecheck, lint, test, build) exit with code 0.

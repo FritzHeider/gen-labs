@@ -1,0 +1,176 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Project {
+  id          String              @id @default(cuid())
+  title       String
+  description String?
+  studioBrand String?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  grids       GridGeneration[]
+  videos      VideoTransition[]
+  shareLinks  ShareLink[]
+  usageLogs   ProviderUsageLog[]
+}
+
+model GridGeneration {
+  id                String               @id @default(cuid())
+  projectId         String
+  project           Project              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentGridId      String?
+  parentGrid        GridGeneration?      @relation("GridBranching", fields: [parentGridId], references: [id], onDelete: SetNull)
+  childGrids        GridGeneration[]     @relation("GridBranching")
+  branchedFromSlot  Int?
+  userPrompt        String
+  referenceImageUrl String?
+  anchorSlot        Int                  @default(5)
+  workflowPreset    String               @default("cinematic_default")
+  customPresetId    String?
+  colorLut          String               @default("Natural")
+  customLutUrl      String?
+  aspectRatio       String               @default("16:9")
+  assetTokenIds     String               @default("[]")
+  globalStyleJson   String
+  compositeGridUrl  String?
+  status            String               @default("completed")
+  createdAt         DateTime             @default(now())
+  frames            GridFrame[]
+  history           GridActionHistory[]
+}
+
+model GridFrame {
+  id                 String            @id @default(cuid())
+  gridId             String
+  grid               GridGeneration    @relation(fields: [gridId], references: [id], onDelete: Cascade)
+  frameIndex         Int               // 1 through 9
+  gridCoordinate     String
+  isAnchorReference  Boolean           @default(false)
+  approvalStatus     String            @default("pending") // "pending" | "approved" | "revision_needed"
+  shotType           String
+  lensAndCamera      String
+  focalLengthMm      Int               @default(50)
+  aperture           String            @default("f/2.8")
+  cameraAzimuthDeg   Float             @default(0)
+  cameraElevationDeg Float             @default(0)
+  seed               Int?
+  safeZoneNotes      String
+  animaticMotionCue  String
+  videoHandoffTags   String            @default("[]")
+  directorNote       String
+  generationPrompt   String
+  imageUrl           String
+  previousImageUrl   String?
+  depthMapUrl        String?
+  cutoutImageUrl     String?
+  width              Int
+  height             Int
+  version            Int               @default(1)
+  updatedAt          DateTime          @updatedAt
+  upscales           UpscaledAsset[]
+  comments           FrameComment[]
+  startForVideos     VideoTransition[] @relation("StartFrame")
+  endForVideos       VideoTransition[] @relation("EndFrame")
+
+  @@unique([gridId, frameIndex])
+}
+
+model GridActionHistory {
+  id           String         @id @default(cuid())
+  gridId       String
+  grid         GridGeneration @relation(fields: [gridId], references: [id], onDelete: Cascade)
+  actionType   String         // "regenerate_tile" | "inpaint_tile" | "reorder_tiles" | "update_notes"
+  snapshotJson String         // Serialized array of all 9 GridFrame states before action
+  createdAt    DateTime       @default(now())
+}
+
+model UpscaledAsset {
+  id                String    @id @default(cuid())
+  frameId           String
+  frame             GridFrame @relation(fields: [frameId], references: [id], onDelete: Cascade)
+  resolutionTier    String    // "1K" | "2K" | "4K"
+  format            String    @default("png") // "png" | "jpg" | "webp"
+  faceEnhance       Boolean   @default(true)
+  width             Int
+  height            Int
+  imageUrl          String
+  upscaleConfigJson String
+  createdAt         DateTime  @default(now())
+}
+
+model VideoTransition {
+  id              String     @id @default(cuid())
+  projectId       String
+  project         Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  startFrameId    String
+  startFrame      GridFrame  @relation("StartFrame", fields: [startFrameId], references: [id], onDelete: Cascade)
+  endFrameId      String?
+  endFrame        GridFrame? @relation("EndFrame", fields: [endFrameId], references: [id], onDelete: SetNull)
+  durationSeconds Int        @default(5)
+  pacingStyle     String     @default("smooth_cinematic")
+  includeFoley    Boolean    @default(false)
+  foleyPrompt     String?
+  directorJson    String
+  videoUrl        String
+  status          String     @default("completed")
+  createdAt       DateTime   @default(now())
+}
+
+model AssetLockerItem {
+  id                String   @id @default(cuid())
+  name              String
+  category          String   // "character" | "mascot" | "product" | "environment" | "style_dna"
+  referenceImageUrl String
+  cutoutImageUrl    String?
+  lockedVisualDna   String
+  createdAt         DateTime @default(now())
+}
+
+model CustomWorkflowPreset {
+  id          String   @id @default(cuid())
+  name        String
+  description String
+  slotsJson   String   // JSON array of 9 slot definitions
+  createdAt   DateTime @default(now())
+}
+
+model ShareLink {
+  id           String    @id @default(cuid())
+  projectId    String
+  project      Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  token        String    @unique
+  passwordHash String?
+  allowComment Boolean   @default(true)
+  expiresAt    DateTime?
+  createdAt    DateTime  @default(now())
+}
+
+model FrameComment {
+  id         String    @id @default(cuid())
+  frameId    String
+  frame      GridFrame @relation(fields: [frameId], references: [id], onDelete: Cascade)
+  authorName String
+  posX       Float     // 0.0 to 1.0 normalized coordinate
+  posY       Float     // 0.0 to 1.0 normalized coordinate
+  body       String
+  resolved   Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+}
+
+model ProviderUsageLog {
+  id           String   @id @default(cuid())
+  projectId    String?
+  project      Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  operation    String   // "grid_llm" | "tile_image" | "tile_inpaint" | "upscale_4k" | "video_gen" | "foley_audio"
+  provider     String   // "openai" | "anthropic" | "fal" | "replicate"
+  latencyMs    Int
+  estimatedUsd Float
+  success      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+}
