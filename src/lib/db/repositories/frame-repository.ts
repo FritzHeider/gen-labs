@@ -90,6 +90,34 @@ export async function updateFrame(id: string, data: UpdateFrameInput) {
   });
 }
 
+export async function updateFrameByGridAndIndex(
+  gridId: string,
+  frameIndex: number,
+  data: UpdateFrameInput
+) {
+  const updateData: Record<string, unknown> = { ...data };
+
+  if (data.videoHandoffTags !== undefined) {
+    updateData.videoHandoffTags = Array.isArray(data.videoHandoffTags)
+      ? JSON.stringify(data.videoHandoffTags)
+      : data.videoHandoffTags;
+  }
+
+  return prisma.gridFrame.update({
+    where: {
+      gridId_frameIndex: {
+        gridId,
+        frameIndex,
+      },
+    },
+    data: updateData,
+    include: {
+      upscales: true,
+      comments: true,
+    },
+  });
+}
+
 export async function updateFrameApproval(
   id: string,
   approvalStatus: "pending" | "approved" | "revision_needed"

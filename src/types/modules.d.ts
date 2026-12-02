@@ -1,0 +1,38 @@
+declare module "lucide-react" {
+  import React from "react";
+
+  export type LucideIcon = React.FC<
+    React.SVGProps<SVGSVGElement> & {
+      size?: number | string;
+      color?: string;
+      strokeWidth?: number | string;
+      className?: string;
+    }
+  >;
+
+  export const Sparkles: LucideIcon;
+  export const Layers: LucideIcon;
+  export const Film: LucideIcon;
+  export const Camera: LucideIcon;
+  export const Play: LucideIcon;
+  export const CheckCircle2: LucideIcon;
+  export const AlertCircle: LucideIcon;
+  export const Loader2: LucideIcon;
+  export const Download: LucideIcon;
+  export const Eye: LucideIcon;
+  export const Maximize2: LucideIcon;
+  export const Undo2: LucideIcon;
+  export const Redo2: LucideIcon;
+  export const ArrowLeftRight: LucideIcon;
+  export const ZoomIn: LucideIcon;
+  export const ZoomOut: LucideIcon;
+  export const Move: LucideIcon;
+  export const Sliders: LucideIcon;
+  export const RefreshCw: LucideIcon;
+  export const Trash2: LucideIcon;
+  export const Share2: LucideIcon;
+  export const Settings: LucideIcon;
+
+  const icons: Record<string, LucideIcon>;
+  export default icons;
+}

@@ -7,6 +7,8 @@ import {
   StyleDnaInputSchema,
   STYLE_DNA_SYSTEM_PROMPT,
   buildStyleDnaPrompt,
+  GridDirectorOutput,
+  GridDirectorOutputSchema,
 } from "./prompts";
 
 export type LlmProvider = "openai" | "anthropic" | "mock";
@@ -15,7 +17,7 @@ export interface StructuredCompletionOptions<T> {
   systemPrompt: string;
   userPrompt: string;
   imageUrl?: string;
-  schema: z.ZodType<T>;
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>;
   schemaName?: string;
   preferredProvider?: "openai" | "anthropic";
   projectId?: string | null;
@@ -96,7 +98,10 @@ function estimateAnthropicCost(usage?: { input_tokens?: number; output_tokens?: 
 /**
  * Deterministic mock data generator when no live API keys are provided or MOCK_LLM=true.
  */
-export function getDeterministicMockResponse<T>(schema: z.ZodType<T>, schemaName?: string): T {
+export function getDeterministicMockResponse<T>(
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schemaName?: string
+): T {
   if (schemaName === "StyleDna" || schema === (StyleDnaSchema as unknown as z.ZodType<T>)) {
     const mockStyleDna: StyleDna = {
       subject_dna:
@@ -121,6 +126,179 @@ export function getDeterministicMockResponse<T>(schema: z.ZodType<T>, schemaName
       confidence_score: 0.95,
     };
     return schema.parse(mockStyleDna);
+  }
+
+  if (
+    schemaName === "GridDirectorOutput" ||
+    schema === (GridDirectorOutputSchema as unknown as z.ZodType<T>)
+  ) {
+    const mockGridDirector: GridDirectorOutput = {
+      global_style_anchor: {
+        subject_dna:
+          "Cinematic hero subject with tailored neutral wool coat, natural skin texture, and sharp eye catchlights.",
+        environment_dna:
+          "Moody architectural interior with textured raw concrete and high-contrast ambient shadows.",
+        lighting_and_lut:
+          "Low-key 3:1 contrast ratio, soft 5600K daylight key light with Kodak Portra 400 filmic grade.",
+        aspect_ratio: "16:9",
+      },
+      frames: [
+        {
+          frame_index: 1,
+          grid_coordinate: "row_1_col_1",
+          is_anchor_reference: false,
+          shot_type: "Establishing Wide Shot",
+          lens_and_camera: "24mm anamorphic, f/5.6, eye-level, slight dolly-in",
+          focal_length_mm: 24,
+          aperture: "f/5.6",
+          camera_azimuth_deg: 0,
+          camera_elevation_deg: 0,
+          safe_zone_notes: "Clean upper-left negative space for title text; bottom-right clear of key details",
+          animatic_motion_cue: "Slow forward push-in (1.0x to 1.08x over 2.5s)",
+          video_handoff_tags: ["establishing", "start_frame_candidate"],
+          director_note: "Introduces the environment and establishes scale before cutting closer.",
+          generation_prompt: "Cinematic establishing wide shot of architectural interior, 24mm anamorphic lens, f/5.6, dramatic lighting.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 2,
+          grid_coordinate: "row_1_col_2",
+          is_anchor_reference: false,
+          shot_type: "Medium Hero Shot",
+          lens_and_camera: "50mm prime, f/2.8, eye-level",
+          focal_length_mm: 50,
+          aperture: "f/2.8",
+          camera_azimuth_deg: -15,
+          camera_elevation_deg: 0,
+          safe_zone_notes: "Centered subject safe zone",
+          animatic_motion_cue: "Gentle lateral track right",
+          video_handoff_tags: ["hero", "transition_candidate"],
+          director_note: "Classic rule-of-thirds subject presentation.",
+          generation_prompt: "Cinematic medium hero shot of subject, 50mm prime, f/2.8 aperture, balanced composition, soft bokeh.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 3,
+          grid_coordinate: "row_1_col_3",
+          is_anchor_reference: false,
+          shot_type: "Dynamic Low-Angle Shot",
+          lens_and_camera: "35mm prime, f/2.8, looking upward +25°",
+          focal_length_mm: 35,
+          aperture: "f/2.8",
+          camera_azimuth_deg: 20,
+          camera_elevation_deg: -25,
+          safe_zone_notes: "Heroic scale with negative space in upper third",
+          animatic_motion_cue: "Upward pedestal boom",
+          video_handoff_tags: ["dynamic", "scale_contrast"],
+          director_note: "Heroic scale and tension looking upward.",
+          generation_prompt: "Dramatic low-angle cinematic shot looking upward +25°, 35mm prime, heroic scale, atmospheric rim light.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 4,
+          grid_coordinate: "row_2_col_1",
+          is_anchor_reference: false,
+          shot_type: "Over-the-Shoulder / POV Perspective",
+          lens_and_camera: "35mm prime, f/2.0, foreground shoulder depth",
+          focal_length_mm: 35,
+          aperture: "f/2.0",
+          camera_azimuth_deg: -45,
+          camera_elevation_deg: 5,
+          safe_zone_notes: "Left third occupied by foreground silhouette",
+          animatic_motion_cue: "Slow rack focus from foreground to midground",
+          video_handoff_tags: ["pov", "narrative_arc"],
+          director_note: "Immersive foreground depth and spatial blocking.",
+          generation_prompt: "Cinematic over-the-shoulder POV perspective, 35mm prime, f/2.0, deep foreground silhouette leading to focal subject.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 5,
+          grid_coordinate: "row_2_col_2",
+          is_anchor_reference: false,
+          shot_type: "Signature Hero Close-Up",
+          lens_and_camera: "85mm portrait prime, f/1.4, shallow DOF",
+          focal_length_mm: 85,
+          aperture: "f/1.4",
+          camera_azimuth_deg: 0,
+          camera_elevation_deg: 0,
+          safe_zone_notes: "Tight crop centered within safe zone",
+          animatic_motion_cue: "Micro slow-motion push-in",
+          video_handoff_tags: ["hero_anchor", "emotion_peak"],
+          director_note: "Signature emotional peak and micro-texture detail.",
+          generation_prompt: "Signature hero close-up portrait, 85mm f/1.4 lens, shallow depth-of-field, exquisite skin texture and eye catchlights.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 6,
+          grid_coordinate: "row_2_col_3",
+          is_anchor_reference: false,
+          shot_type: "High-Angle / 45° Elevated View",
+          lens_and_camera: "28mm wide, f/4.0, elevated looking down",
+          focal_length_mm: 28,
+          aperture: "f/4.0",
+          camera_azimuth_deg: 30,
+          camera_elevation_deg: 45,
+          safe_zone_notes: "Downward perspective with clean margins",
+          animatic_motion_cue: "Crane descent along 45-degree axis",
+          video_handoff_tags: ["spatial_blocking", "overview"],
+          director_note: "Spatial layout and blocking from an elevated vantage.",
+          generation_prompt: "High-angle 45-degree elevated cinematic view, 28mm wide lens, architectural perspective looking down on scene.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 7,
+          grid_coordinate: "row_3_col_1",
+          is_anchor_reference: false,
+          shot_type: "Extreme Macro / Texture Detail",
+          lens_and_camera: "100mm macro, f/2.8, 1:1 reproduction",
+          focal_length_mm: 100,
+          aperture: "f/2.8",
+          camera_azimuth_deg: 0,
+          camera_elevation_deg: -10,
+          safe_zone_notes: "High-detail macro texture filling frame",
+          animatic_motion_cue: "Slow linear horizontal macro crawl",
+          video_handoff_tags: ["macro", "texture_synthesis"],
+          director_note: "Extreme macro detail highlighting materiality and tactile texture.",
+          generation_prompt: "Extreme macro detail shot, 100mm macro lens, f/2.8, tactile fabric weave and material reflection, crisp sharpness.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 8,
+          grid_coordinate: "row_3_col_2",
+          is_anchor_reference: false,
+          shot_type: "Dynamic Motion / Dutch Angle",
+          lens_and_camera: "24mm wide, f/4.0, 15° roll angle",
+          focal_length_mm: 24,
+          aperture: "f/4.0",
+          camera_azimuth_deg: -20,
+          camera_elevation_deg: 10,
+          safe_zone_notes: "Angled horizon line; keep critical elements in diagonal bounds",
+          animatic_motion_cue: "Fast whip-pan transition cue",
+          video_handoff_tags: ["dynamic_motion", "dutch_angle"],
+          director_note: "Energetic Dutch tilt delivering urgency and dynamic kinetic rhythm.",
+          generation_prompt: "Dynamic Dutch tilt angle shot, 24mm wide lens with 15-degree roll, energetic motion lines and kinetic tension.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+        {
+          frame_index: 9,
+          grid_coordinate: "row_3_col_3",
+          is_anchor_reference: false,
+          shot_type: "Atmospheric Wide / Silhouette Outro",
+          lens_and_camera: "35mm prime, f/5.6, strong rim backlight",
+          focal_length_mm: 35,
+          aperture: "f/5.6",
+          camera_azimuth_deg: 0,
+          camera_elevation_deg: 0,
+          safe_zone_notes: "Dramatic negative space across upper half; bottom-right timestamp safe",
+          animatic_motion_cue: "Slow fade-out with gradual pull-back",
+          video_handoff_tags: ["outro", "end_frame_candidate"],
+          director_note: "Atmospheric rim-lit outro silhouette creating closure.",
+          generation_prompt: "Atmospheric wide cinematic outro shot, 35mm lens, golden rim backlighting with deep dramatic silhouette and atmospheric haze.",
+          negative_prompt: "blurry, low quality, artifacts, watermark",
+        },
+      ],
+    };
+    return schema.parse(mockGridDirector);
   }
 
   // Fallback generic parse attempt
@@ -406,7 +584,7 @@ export async function generateStructuredCompletion<T>(
     }
 
     return {
-      data: mockData,
+      data: mockData as T,
       rawJson: mockJson,
       provider: "mock",
       model: "mock-director-v2",
