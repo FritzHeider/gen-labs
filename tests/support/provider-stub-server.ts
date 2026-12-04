@@ -1,0 +1,564 @@
+import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import http, { IncomingMessage, ServerResponse } from "node:http";
+import { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import sharp from "sharp";
+import { GRID_DIRECTOR_FIXTURE, STYLE_DNA_FIXTURE } from "./llm-fixtures";
+
+/**
+ * Test-only HTTP server that speaks the wire formats of the four AI providers the app calls
+ * (OpenAI chat completions, Anthropic messages, Fal synchronous models, Replicate predictions).
+ * The production adapters reach it through their base URL environment variables, so tests and
+ * local `next start` checks run the real HTTP code paths without provider keys.
+ *
+ * Images are real PNGs returned as `data:` URLs (the app's SSRF guard refuses loopback URLs).
+ * It reflects our reading of the provider formats; it proves nothing about the providers themselves.
+ */
+
+export type StubProvider = "openai" | "anthropic" | "fal" | "replicate";
+
+export const STUB_API_KEY = "stub-key";
+
+export interface StubRequestRecord {
+  provider: StubProvider | "control" | "unknown";
+  method: string;
+  path: string;
+  /** Model named in the URL (Fal, Replicate) or in the body (OpenAI, Anthropic). */
+  model: string | null;
+  authorized: boolean;
+  status: number;
+  body: unknown;
+}
+
+export interface StubFailureRule {
+  provider: StubProvider;
+  /** Only requests whose raw body contains this text fail. Omit to fail any request. */
+  bodyIncludes?: string;
+  /** HTTP status of the forced failure. Default 500. */
+  status?: number;
+  /** How many matching requests fail. Default 1; `Infinity` (or `"all"` over HTTP) for every one. */
+  times?: number;
+}
+
+export interface ProviderStubOptions {
+  port?: number;
+  /** Key the stub accepts. Default `stub-key`. */
+  apiKey?: string;
+}
+
+export interface ProviderStub {
+  /** Origin, e.g. `http://127.0.0.1:4010`. */
+  url: string;
+  port: number;
+  requests: StubRequestRecord[];
+  /** Makes upcoming matching provider requests fail. */
+  fail(rule: StubFailureRule): void;
+  /** Forgets recorded requests and pending failure rules. */
+  reset(): void;
+  /** Environment variables that point the app at this stub. */
+  env(): Record<string, string>;
+  close(): Promise<void>;
+}
+
+interface PendingFailure extends StubFailureRule {
+  remaining: number;
+}
+
+const TRANSPARENT = { r: 0, g: 0, b: 0, alpha: 0 };
+
+function pngDataUrl(bytes: Buffer): string {
+  return `data:image/png;base64,${bytes.toString("base64")}`;
+}
+
+function clampSize(value: unknown, fallback: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : fallback;
+  return Math.min(4096, Math.max(16, n));
+}
+
+/** A colour derived from the text, so nine different tile prompts give nine visibly different tiles. */
+function colourFor(text: string): { r: number; g: number; b: number } {
+  const digest = createHash("sha256").update(text).digest();
+  return { r: digest[0], g: digest[1], b: digest[2] };
+}
+
+/** A solid tile with a darker inner block, so it is a real picture with more than one colour. */
+async function renderTile(prompt: string, width: number, height: number): Promise<Buffer> {
+  const colour = colourFor(prompt);
+  const inner = await sharp({
+    create: {
+      width: Math.max(1, Math.round(width / 4)),
+      height: Math.max(1, Math.round(height / 4)),
+      channels: 3,
+      background: { r: colour.r >> 1, g: colour.g >> 1, b: colour.b >> 1 },
+    },
+  })
+    .png()
+    .toBuffer();
+  return sharp({ create: { width, height, channels: 3, background: colour } })
+    .composite([{ input: inner, gravity: "center" }])
+    .png()
+    .toBuffer();
+}
+
+function decodeDataUrl(value: unknown): Buffer | null {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^data:[^;,]+;base64,(.+)$/s);
+  return match ? Buffer.from(match[1], "base64") : null;
+}
+
+/** The input picture (when sent inline) or a generated one when the caller sent a remote URL. */
+async function sourceImage(value: unknown, fallbackSeed: string): Promise<Buffer> {
+  return decodeDataUrl(value) ?? renderTile(fallbackSeed, 512, 512);
+}
+
+/** Keeps the centre of the picture and makes a border of a quarter of each side fully transparent. */
+async function renderCutout(input: Buffer): Promise<Buffer> {
+  const meta = await sharp(input).metadata();
+  const width = meta.width ?? 512;
+  const height = meta.height ?? 512;
+  const left = Math.max(1, Math.floor(width / 4));
+  const top = Math.max(1, Math.floor(height / 4));
+  const innerWidth = Math.max(1, width - 2 * left);
+  const innerHeight = Math.max(1, height - 2 * top);
+  return sharp(input)
+    .ensureAlpha()
+    .extract({ left, top, width: innerWidth, height: innerHeight })
+    .extend({
+      left,
+      top,
+      right: width - left - innerWidth,
+      bottom: height - top - innerHeight,
+      background: TRANSPARENT,
+    })
+    .png()
+    .toBuffer();
+}
+
+async function renderUpscale(input: Buffer, scale: number): Promise<{ bytes: Buffer; width: number; height: number }> {
+  const meta = await sharp(input).metadata();
+  const width = clampSize((meta.width ?? 512) * scale, 1024);
+  const height = clampSize((meta.height ?? 512) * scale, 1024);
+  const bytes = await sharp(input).resize(width, height, { fit: "fill", kernel: "lanczos3" }).png().toBuffer();
+  return { bytes, width, height };
+}
+
+/** Repaints the masked (white) area of the picture with a colour derived from the prompt. */
+async function renderInpaint(input: Buffer, mask: Buffer | null, prompt: string): Promise<Buffer> {
+  const meta = await sharp(input).metadata();
+  const width = meta.width ?? 512;
+  const height = meta.height ?? 512;
+  const fill = sharp({ create: { width, height, channels: 3, background: colourFor(prompt) } });
+  if (!mask) {
+    return fill.png().toBuffer();
+  }
+  const alpha = await sharp(mask).resize(width, height, { fit: "fill" }).greyscale().extractChannel(0).toBuffer();
+  const patch = await fill.joinChannel(alpha).png().toBuffer();
+  return sharp(input).composite([{ input: patch }]).png().toBuffer();
+}
+
+async function renderDepth(input: Buffer): Promise<Buffer> {
+  return sharp(input).greyscale().blur(4).png().toBuffer();
+}
+
+/** A real PCM WAV file: a quiet 220 Hz tone of the requested length. */
+function renderWav(durationSeconds: number): Buffer {
+  const sampleRate = 8000;
+  const samples = Math.max(1, Math.round(sampleRate * Math.min(30, Math.max(0.1, durationSeconds))));
+  const data = Buffer.alloc(samples * 2);
+  for (let i = 0; i < samples; i++) {
+    data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / sampleRate) * 6000), i * 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+/** A real H.264 MP4 of the start image, rendered with the project's ffmpeg binary. */
+async function renderMp4(startImage: Buffer, durationSeconds: number): Promise<Buffer> {
+  const { path: ffmpegPath } = (await import("@ffmpeg-installer/ffmpeg")).default as { path: string };
+  const dir = await mkdtemp(path.join(tmpdir(), "provider-stub-"));
+  try {
+    const framePath = path.join(dir, "frame.png");
+    const outPath = path.join(dir, "out.mp4");
+    await sharp(startImage).resize(320, 180, { fit: "cover" }).png().toFile(framePath);
+    const seconds = Math.min(10, Math.max(1, Math.round(durationSeconds)));
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        ffmpegPath,
+        ["-y", "-loop", "1", "-i", framePath, "-t", String(seconds), "-r", "12", "-pix_fmt", "yuv420p", "-c:v", "libx264", outPath],
+        (error) => (error ? reject(error) : resolve())
+      );
+    });
+    return await readFile(outPath);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+type ModelKind = "image" | "upscale" | "inpaint" | "depth" | "rmbg" | "video" | "audio";
+
+function kindOfModel(model: string): ModelKind {
+  const name = model.toLowerCase();
+  if (/rmbg|remove-bg|background/.test(name)) return "rmbg";
+  if (/depth/.test(name)) return "depth";
+  if (/upscal|esrgan/.test(name)) return "upscale";
+  if (/fill|inpaint/.test(name)) return "inpaint";
+  if (/audio|foley/.test(name)) return "audio";
+  if (/video|kling|runway|veo/.test(name)) return "video";
+  return "image";
+}
+
+const ASPECT_SIZES: Record<string, [number, number]> = {
+  "16:9": [1280, 720],
+  "9:16": [720, 1280],
+  "1:1": [1024, 1024],
+  "4:3": [1024, 768],
+  "3:4": [768, 1024],
+  "21:9": [1344, 576],
+};
+
+class StubHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+function str(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function num(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Runs one media model. `input` uses Fal field names; Replicate inputs are mapped by the caller. */
+async function runMediaModel(model: string, input: Record<string, unknown>): Promise<{ kind: ModelKind; url: string; width?: number; height?: number }> {
+  const kind = kindOfModel(model);
+  const prompt = str(input.prompt, model);
+  switch (kind) {
+    case "image": {
+      const size = (input.image_size ?? {}) as { width?: unknown; height?: unknown };
+      const width = clampSize(size.width, 1280);
+      const height = clampSize(size.height, 720);
+      return { kind, url: pngDataUrl(await renderTile(prompt, width, height)), width, height };
+    }
+    case "upscale": {
+      const up = await renderUpscale(await sourceImage(input.image_url, prompt), Math.min(4, Math.max(1, num(input.scale, 2))));
+      return { kind, url: pngDataUrl(up.bytes), width: up.width, height: up.height };
+    }
+    case "inpaint": {
+      const bytes = await renderInpaint(await sourceImage(input.image_url, prompt), decodeDataUrl(input.mask_url), prompt);
+      return { kind, url: pngDataUrl(bytes) };
+    }
+    case "depth":
+      return { kind, url: pngDataUrl(await renderDepth(await sourceImage(input.image_url, model))) };
+    case "rmbg":
+      return { kind, url: pngDataUrl(await renderCutout(await sourceImage(input.image_url, model))) };
+    case "video": {
+      const bytes = await renderMp4(await sourceImage(input.image_url, prompt), num(input.duration, 5));
+      return { kind, url: `data:video/mp4;base64,${bytes.toString("base64")}` };
+    }
+    case "audio":
+      return { kind, url: `data:audio/wav;base64,${renderWav(num(input.duration, 5)).toString("base64")}` };
+  }
+}
+
+function falResponse(result: Awaited<ReturnType<typeof runMediaModel>>, seed: unknown): unknown {
+  const image = { url: result.url, width: result.width, height: result.height, content_type: "image/png" };
+  switch (result.kind) {
+    case "image":
+      return { images: [image], seed: num(seed, 424242), has_nsfw_concepts: [false] };
+    case "inpaint":
+      return { images: [image] };
+    case "upscale":
+    case "rmbg":
+      return { image };
+    case "depth":
+      return { image, depth_map: image };
+    case "video":
+      return { video: { url: result.url, content_type: "video/mp4" } };
+    case "audio":
+      return { audio: { url: result.url, content_type: "audio/wav" } };
+  }
+}
+
+/** Translates a Replicate `input` object to the field names `runMediaModel` reads. */
+function replicateInput(input: Record<string, unknown>): Record<string, unknown> {
+  const [width, height] = ASPECT_SIZES[str(input.aspect_ratio, "16:9")] ?? ASPECT_SIZES["16:9"];
+  return {
+    prompt: input.prompt,
+    image_size: { width, height },
+    image_url: input.image ?? input.start_image ?? input.image_url,
+    mask_url: input.mask,
+    scale: input.scale,
+    duration: input.duration,
+  };
+}
+
+function llmFixtureFor(systemPrompt: string): unknown {
+  if (/Core Visual Director/.test(systemPrompt)) return GRID_DIRECTOR_FIXTURE;
+  if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
+  throw new StubHttpError(400, "provider stub: no fixture for this system prompt (add one in tests/support/llm-fixtures.ts)");
+}
+
+function summarise(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return value.length > 200 ? `${value.slice(0, 200)}… (${value.length} chars)` : value;
+  if (Array.isArray(value)) return depth > 6 ? "[…]" : value.map((item) => summarise(item, depth + 1));
+  if (value && typeof value === "object") {
+    if (depth > 6) return "{…}";
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, summarise(item, depth + 1)]));
+  }
+  return value;
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 64 * 1024 * 1024) throw new StubHttpError(413, "provider stub: request body too large");
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(text) });
+  res.end(text);
+}
+
+export async function startProviderStub(options?: ProviderStubOptions): Promise<ProviderStub> {
+  const apiKey = options?.apiKey ?? STUB_API_KEY;
+  const requests: StubRequestRecord[] = [];
+  let failures: PendingFailure[] = [];
+  const predictions = new Map<string, Record<string, unknown>>();
+
+  function takeFailure(provider: StubProvider, rawBody: string): PendingFailure | null {
+    const hit = failures.find(
+      (rule) => rule.provider === provider && rule.remaining > 0 && (!rule.bodyIncludes || rawBody.includes(rule.bodyIncludes))
+    );
+    if (!hit) return null;
+    hit.remaining -= 1;
+    return hit;
+  }
+
+  function addFailure(rule: StubFailureRule): void {
+    failures.push({ ...rule, remaining: rule.times ?? 1 });
+  }
+
+  function isAuthorized(provider: StubProvider, req: IncomingMessage): boolean {
+    const authorization = req.headers.authorization ?? "";
+    switch (provider) {
+      case "openai":
+      case "replicate":
+        return authorization === `Bearer ${apiKey}`;
+      case "fal":
+        return authorization === `Key ${apiKey}`;
+      case "anthropic":
+        return req.headers["x-api-key"] === apiKey && typeof req.headers["anthropic-version"] === "string";
+    }
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse, record: StubRequestRecord): Promise<void> {
+    const method = req.method ?? "GET";
+    const pathname = new URL(req.url ?? "/", "http://stub").pathname;
+    const rawBody = method === "POST" ? await readBody(req) : "";
+    let body: Record<string, unknown> = {};
+    if (rawBody) {
+      try {
+        body = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        throw new StubHttpError(400, "provider stub: request body is not JSON");
+      }
+    }
+    record.body = summarise(body);
+
+    // Control endpoints, for a stub running as its own process next to `next start`.
+    if (pathname.startsWith("/__stub/")) {
+      record.provider = "control";
+      if (method === "GET" && pathname === "/__stub/requests") {
+        return send(res, 200, { requests: requests.filter((entry) => entry.provider !== "control") });
+      }
+      if (method === "POST" && pathname === "/__stub/reset") {
+        requests.length = 0;
+        failures = [];
+        return send(res, 200, { ok: true });
+      }
+      if (method === "POST" && pathname === "/__stub/fail") {
+        const provider = str(body.provider);
+        if (!["openai", "anthropic", "fal", "replicate"].includes(provider)) {
+          throw new StubHttpError(400, "provider stub: 'provider' must be openai, anthropic, fal or replicate");
+        }
+        addFailure({
+          provider: provider as StubProvider,
+          bodyIncludes: typeof body.bodyIncludes === "string" ? body.bodyIncludes : undefined,
+          status: num(body.status, 500),
+          times: body.times === "all" ? Infinity : num(body.times, 1),
+        });
+        return send(res, 200, { ok: true });
+      }
+      throw new StubHttpError(404, "provider stub: unknown control endpoint");
+    }
+
+    const provider = (["openai", "anthropic", "fal", "replicate"] as const).find((name) => pathname.startsWith(`/${name}/`));
+    if (!provider) {
+      throw new StubHttpError(404, `provider stub: no route for ${method} ${pathname}`);
+    }
+    record.provider = provider;
+    record.authorized = isAuthorized(provider, req);
+    if (!record.authorized) {
+      throw new StubHttpError(401, "provider stub: missing or wrong API key");
+    }
+    const rest = pathname.slice(provider.length + 1);
+
+    const forced = takeFailure(provider, rawBody);
+    if (forced) {
+      throw new StubHttpError(forced.status ?? 500, "provider stub: forced failure");
+    }
+
+    if (provider === "openai" && method === "POST" && rest === "/v1/chat/completions") {
+      record.model = str(body.model) || null;
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : [];
+      const system = messages.find((message) => message.role === "system");
+      const fixture = llmFixtureFor(str(system?.content));
+      return send(res, 200, {
+        id: `chatcmpl-${randomUUID()}`,
+        object: "chat.completion",
+        model: body.model,
+        choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(fixture) }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1200, completion_tokens: 900, total_tokens: 2100 },
+      });
+    }
+
+    if (provider === "anthropic" && method === "POST" && rest === "/v1/messages") {
+      record.model = str(body.model) || null;
+      const fixture = llmFixtureFor(str(body.system));
+      return send(res, 200, {
+        id: `msg_${randomUUID()}`,
+        type: "message",
+        role: "assistant",
+        model: body.model,
+        content: [{ type: "text", text: JSON.stringify(fixture) }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1200, output_tokens: 900 },
+      });
+    }
+
+    if (provider === "fal" && method === "POST" && rest.length > 1) {
+      const model = rest.slice(1);
+      record.model = model;
+      return send(res, 200, falResponse(await runMediaModel(model, body), body.seed));
+    }
+
+    if (provider === "replicate") {
+      const create = rest.match(/^\/v1\/models\/(.+)\/predictions$/);
+      if (method === "POST" && create) {
+        const model = create[1];
+        record.model = model;
+        const input = (body.input ?? {}) as Record<string, unknown>;
+        const result = await runMediaModel(model, replicateInput(input));
+        const id = randomUUID().replace(/-/g, "");
+        const done = {
+          id,
+          model,
+          status: "succeeded",
+          input: summarise(input),
+          output: result.url,
+          error: null,
+          urls: { get: `${origin}/replicate/v1/predictions/${id}` },
+        };
+        predictions.set(id, done);
+        // Like the real API: without "Prefer: wait" the answer comes back unfinished and is polled.
+        const waits = typeof req.headers.prefer === "string" && req.headers.prefer.startsWith("wait");
+        return send(res, 201, waits ? done : { ...done, status: "starting", output: null });
+      }
+      const poll = rest.match(/^\/v1\/predictions\/([a-z0-9]+)$/);
+      if (method === "GET" && poll) {
+        const found = predictions.get(poll[1]);
+        if (!found) throw new StubHttpError(404, "provider stub: unknown prediction");
+        return send(res, 200, found);
+      }
+    }
+
+    throw new StubHttpError(404, `provider stub: no route for ${method} ${pathname}`);
+  }
+
+  const server = http.createServer((req, res) => {
+    const record: StubRequestRecord = {
+      provider: "unknown",
+      method: req.method ?? "GET",
+      path: new URL(req.url ?? "/", "http://stub").pathname,
+      model: null,
+      authorized: false,
+      status: 0,
+      body: null,
+    };
+    requests.push(record);
+    res.on("finish", () => {
+      record.status = res.statusCode;
+    });
+    handle(req, res, record).catch((error: unknown) => {
+      const status = error instanceof StubHttpError ? error.status : 500;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) {
+        send(res, status, { error: { message }, detail: message });
+      } else {
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(options?.port ?? 0, "127.0.0.1", () => resolve());
+  });
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  return {
+    url: origin,
+    port,
+    requests,
+    fail: addFailure,
+    reset() {
+      requests.length = 0;
+      failures = [];
+    },
+    env() {
+      return {
+        OPENAI_API_KEY: apiKey,
+        OPENAI_BASE_URL: `${origin}/openai/v1`,
+        ANTHROPIC_API_KEY: apiKey,
+        ANTHROPIC_BASE_URL: `${origin}/anthropic/v1`,
+        FAL_KEY: apiKey,
+        FAL_BASE_URL: `${origin}/fal`,
+        REPLICATE_API_TOKEN: apiKey,
+        REPLICATE_BASE_URL: `${origin}/replicate/v1`,
+      };
+    },
+    close() {
+      return new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    },
+  };
+}

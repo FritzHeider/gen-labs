@@ -16,6 +16,7 @@ import {
   GenerateFoleyOptions,
   GenerateFoleyResult,
 } from "./types";
+import { getProviderBaseUrl } from "../endpoints";
 
 export class FalProviderAdapter implements AIProviderAdapter {
   public readonly name: AIProviderName = "fal";
@@ -23,6 +24,10 @@ export class FalProviderAdapter implements AIProviderAdapter {
 
   constructor(fetchFn?: typeof fetch) {
     this.defaultFetchFn = fetchFn ?? globalThis.fetch;
+  }
+
+  public isConfigured(): boolean {
+    return Boolean(process.env.FAL_KEY);
   }
 
   private getApiKey(): string {
@@ -59,7 +64,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       enable_safety_checker: false,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -117,7 +122,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       face_enhance: options.faceEnhance ?? false,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -174,7 +179,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       seed: options.seed,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -223,7 +228,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       image_url: options.imageUrl,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -272,7 +277,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       image_url: options.imageUrl,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -324,7 +329,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       duration: durationSeconds >= 10 ? "10" : "5",
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,
@@ -376,7 +381,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
       video_url: options.referenceVideoUrl,
     };
 
-    const res = await fetchFn(`https://fal.run/${model}`, {
+    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
       method: "POST",
       headers: {
         Authorization: `Key ${apiKey}`,

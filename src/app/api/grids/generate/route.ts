@@ -16,14 +16,19 @@ import { normalizeAssetPresence } from "@/lib/assets/presence";
 import { getProjectById } from "@/lib/db/repositories/project-repository";
 import { attachFramesToGrid, createGrid } from "@/lib/db/repositories/grid-repository";
 
+import { assertLlmConfigured } from "@/lib/ai/llm-client";
+import { AIProviderNotConfiguredError, LlmProvidersFailedError } from "@/lib/ai/errors";
+import { assertImageProviderConfigured } from "@/lib/ai/providers/registry";
+import { AIProviderFailoverError } from "@/lib/ai/providers/types";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function upstreamStatus(message: string): number {
-  const lower = message.toLowerCase();
-  return lower.includes("upstream") || lower.includes("rate limit") || lower.includes("api key")
-    ? 502
-    : 500;
+/** Status for a failure of the AI layer: 503 not configured, 502 providers failed, otherwise 500. */
+function aiFailureStatus(error: unknown): number {
+  if (error instanceof AIProviderNotConfiguredError) return 503;
+  if (error instanceof LlmProvidersFailedError || error instanceof AIProviderFailoverError) return 502;
+  return 500;
 }
 
 export async function POST(req: NextRequest | Request) {
@@ -47,6 +52,18 @@ export async function POST(req: NextRequest | Request) {
     }
 
     const data = validation.data;
+
+    // Without a director and an image provider the request cannot succeed: refuse it before
+    // any record is created.
+    try {
+      assertLlmConfigured();
+      assertImageProviderConfigured();
+    } catch (error: unknown) {
+      if (error instanceof AIProviderNotConfiguredError) {
+        return NextResponse.json({ error: error.message }, { status: 503 });
+      }
+      throw error;
+    }
 
     const project = await getProjectById(data.projectId);
     if (!project) {
@@ -132,7 +149,7 @@ export async function POST(req: NextRequest | Request) {
       await markGridFailed(grid.id, `Grid Director planning failed: ${message}`);
       return NextResponse.json(
         { error: `Grid Director planning failed: ${message}`, gridId: grid.id, status: "failed" },
-        { status: upstreamStatus(message) }
+        { status: aiFailureStatus(error) }
       );
     }
 
@@ -177,6 +194,6 @@ export async function POST(req: NextRequest | Request) {
     );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: message }, { status: upstreamStatus(message) });
+    return NextResponse.json({ error: message }, { status: aiFailureStatus(error) });
   }
 }

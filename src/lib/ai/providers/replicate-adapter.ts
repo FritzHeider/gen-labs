@@ -16,6 +16,7 @@ import {
   GenerateFoleyOptions,
   GenerateFoleyResult,
 } from "./types";
+import { getProviderBaseUrl } from "../endpoints";
 
 interface ReplicatePredictionResponse {
   id: string;
@@ -36,6 +37,10 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
 
   constructor(fetchFn?: typeof fetch) {
     this.defaultFetchFn = fetchFn ?? globalThis.fetch;
+  }
+
+  public isConfigured(): boolean {
+    return Boolean(process.env.REPLICATE_API_TOKEN);
   }
 
   private getApiKey(): string {
@@ -59,7 +64,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
     fetchFn: typeof fetch,
     apiKey: string
   ): Promise<ReplicatePredictionResponse> {
-    const endpoint = `https://api.replicate.com/v1/models/${model}/predictions`;
+    const endpoint = `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
 
     const res = await fetchFn(endpoint, {
       method: "POST",

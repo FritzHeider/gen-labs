@@ -31,6 +31,8 @@ import {
   isPrivateAddress,
 } from "@/lib/grids";
 import { aiRegistry } from "@/lib/ai/providers/registry";
+import { LlmProvidersFailedError } from "@/lib/ai/errors";
+import { useProviderStub } from "../support/provider-env";
 import * as llmClient from "@/lib/ai/llm-client";
 import { getMediaStore } from "@/lib/storage/media-store";
 import type { GenerateImageOptions } from "@/lib/ai/providers/types";
@@ -171,9 +173,6 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
 
   beforeEach(async () => {
     process.env = { ...originalEnv };
-    process.env.MOCK_LLM = "true";
-    process.env.MOCK_AI_PROVIDERS = "true";
-    aiRegistry.setMockMode(true);
     gridStreamManager.resetAll();
 
     // Create a fresh test project
@@ -184,6 +183,11 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
     testProjectId = proj.id;
     testProjectIds.push(proj.id);
   });
+
+  const providerStub = useProviderStub();
+  /** True for a request the code under test sends to the provider stub (not to an asset host). */
+  const isStubCall = (input: Parameters<typeof fetch>[0]): boolean =>
+    String(input instanceof Request ? input.url : input).startsWith(providerStub().url);
 
   afterAll(async () => {
     // Let background generations started by POSTs settle, then remove the media they wrote
@@ -205,7 +209,6 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
 
   afterEach(async () => {
     process.env = { ...originalEnv };
-    aiRegistry.setMockMode(null);
     gridStreamManager.resetAll();
     vi.restoreAllMocks();
   });
@@ -422,7 +425,7 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
 
     it("keeps a failed grid record when the Grid Director call fails", async () => {
       vi.spyOn(llmClient, "generateStructuredCompletion").mockRejectedValueOnce(
-        new Error("Upstream LLM provider unavailable")
+        new LlmProvidersFailedError(["OpenAI: Upstream LLM provider unavailable"])
       );
       const res = await postGenerate({
         projectId: testProjectId,
@@ -646,14 +649,9 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
     it("reports tile_failed + grid_failed when the provider fails for one tile and never reports completed", async () => {
       const grid = await createPlannedGrid(testProjectId);
       const failingPrompt = grid.frames.find((f) => f.frameIndex === 4)!.generationPrompt;
-      const mockAdapter = aiRegistry.getAdapter("mock");
-      const realGenerate = mockAdapter.generateImage.bind(mockAdapter);
-      vi.spyOn(mockAdapter, "generateImage").mockImplementation(async (opts: GenerateImageOptions) => {
-        if (opts.prompt === failingPrompt) {
-          throw new Error("Provider exploded on slot 4");
-        }
-        return realGenerate(opts);
-      });
+      // Both image providers refuse this one prompt, so failover cannot rescue the tile
+      providerStub().fail({ provider: "fal", bodyIncludes: JSON.stringify(failingPrompt), status: 500 });
+      providerStub().fail({ provider: "replicate", bodyIncludes: JSON.stringify(failingPrompt), status: 500 });
 
       const outcome = await startGridTileGeneration(grid.id);
       expect(outcome.status).toBe("failed");
@@ -663,7 +661,11 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       expect(events.filter((e) => e.type === "tile_completed")).toHaveLength(8);
       const tileFailed = events.filter((e) => e.type === "tile_failed");
       expect(tileFailed).toHaveLength(1);
-      expect(tileFailed[0]).toMatchObject({ frameIndex: 4, message: "Provider exploded on slot 4" });
+      expect(tileFailed[0]).toMatchObject({ frameIndex: 4 });
+      const failureMessage = (tileFailed[0] as { message: string }).message;
+      expect(failureMessage).toContain("All AI providers failed for operation 'tile_image'");
+      expect(failureMessage).toContain("[Fal.ai] Image generation failed (500)");
+      expect(failureMessage).toContain("[Replicate] Prediction creation failed (500)");
       expect(events.filter((e) => e.type === "grid_completed")).toHaveLength(0);
       expect(events.filter((e) => e.type === "composite_ready")).toHaveLength(0);
       expect(events.filter(isTerminalGridEvent)).toHaveLength(1);
@@ -692,14 +694,19 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
         referenceImageUrl: "https://images.example.com/missing-reference.png",
         anchorSlot: 2,
       });
-      const fetchFn = vi.fn(async () => new Response("gone", { status: 404 })) as unknown as typeof fetch;
+      const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        isStubCall(input) ? fetch(input, init) : new Response("gone", { status: 404 })
+      );
 
       const outcome = await startGridTileGeneration(grid.id, {
-        fetchFn,
+        fetchFn: fetchFn as unknown as typeof fetch,
         resolveHost: async () => ["93.184.216.34"],
       });
 
-      expect(fetchFn).toHaveBeenCalledTimes(1);
+      // One fetch for the reference image; the other 8 tiles went to the image provider
+      const referenceCalls = fetchFn.mock.calls.filter(([input]) => !isStubCall(input));
+      expect(referenceCalls).toHaveLength(1);
+      expect(String(referenceCalls[0][0])).toBe("https://images.example.com/missing-reference.png");
       expect(outcome.status).toBe("failed");
       expect(outcome.failedFrameIndexes).toEqual([2]);
       expect(outcome.message).toContain("HTTP 404");
@@ -715,21 +722,24 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       const grid = await createPlannedGrid(testProjectId, {
         referenceImageUrl: "https://rebind.example.com/ref.png",
       });
-      const fetchFn = vi.fn() as unknown as typeof fetch;
+      const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        if (isStubCall(input)) return fetch(input, init);
+        throw new Error(`unexpected fetch of ${String(input)}`);
+      });
       const outcome = await startGridTileGeneration(grid.id, {
-        fetchFn,
+        fetchFn: fetchFn as unknown as typeof fetch,
         resolveHost: async () => ["10.0.0.7"],
       });
-      expect(fetchFn).not.toHaveBeenCalled();
+      expect(fetchFn.mock.calls.filter(([input]) => !isStubCall(input))).toHaveLength(0);
       expect(outcome.status).toBe("failed");
       expect(outcome.message).toContain("non-public address 10.0.0.7");
     });
 
     it("delivers all 9 tile_completed events exactly once to a client that connects mid-generation", async () => {
-      const mockAdapter = aiRegistry.getAdapter("mock");
-      const realGenerate = mockAdapter.generateImage.bind(mockAdapter);
+      const falAdapter = aiRegistry.getAdapter("fal");
+      const realGenerate = falAdapter.generateImage.bind(falAdapter);
       let call = 0;
-      vi.spyOn(mockAdapter, "generateImage").mockImplementation(async (opts: GenerateImageOptions) => {
+      vi.spyOn(falAdapter, "generateImage").mockImplementation(async (opts: GenerateImageOptions) => {
         const delay = 40 * ++call;
         await new Promise((resolve) => setTimeout(resolve, delay));
         return realGenerate(opts);

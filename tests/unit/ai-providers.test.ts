@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import sharp from "sharp";
+import { useProviderStub } from "../support/provider-env";
 import {
   CircuitBreaker,
   FalProviderAdapter,
   ReplicateProviderAdapter,
-  MockProviderAdapter,
   AIProviderRegistry,
   AIProviderFailoverError,
   executeImageGeneration,
@@ -32,6 +33,14 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
     delete process.env.REPLICATE_API_TOKEN;
     vi.restoreAllMocks();
   });
+
+  // Tests here start with no provider configured and set what they need; the two that run over
+  // HTTP point the environment at the stub themselves.
+  const providerStub = useProviderStub({ configure: false });
+
+  function dataUrlBytes(url: string): Buffer {
+    return Buffer.from(url.slice(url.indexOf(",") + 1), "base64");
+  }
 
   // =========================================================================
   // 1. Circuit Breaker Unit Tests
@@ -109,85 +118,6 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
     });
   });
 
-  // =========================================================================
-  // 2. Mock Adapter Unit Tests (All 7 Capabilities)
-  // =========================================================================
-  describe("Mock Provider Adapter", () => {
-    const mock = new MockProviderAdapter();
-
-    it("generates deterministic mock image with valid SVG data URL", async () => {
-      const res = await mock.generateImage({
-        prompt: "Neon samurai standing in rain",
-        seed: 12345,
-        aspectRatio: "16:9",
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.model).toBe("mock-flux-pro");
-      expect(res.imageUrl).toContain("data:image/svg+xml;base64,");
-      expect(res.seed).toBe(12345);
-      expect(res.width).toBe(1280);
-      expect(res.height).toBe(720);
-      expect(res.latencyMs).toBeGreaterThanOrEqual(0);
-      expect(res.estimatedUsd).toBe(0.0001);
-    });
-
-    it("upscales tile with mock clarity upscaler SVG", async () => {
-      const res = await mock.upscaleTile({
-        imageUrl: "data:image/svg+xml;base64,sample",
-        scaleFactor: 4,
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.imageUrl).toContain("data:image/svg+xml;base64,");
-      expect(res.scaleFactor).toBe(4);
-    });
-
-    it("inpaints tile with mock flux fill SVG", async () => {
-      const res = await mock.inpaintTile({
-        imageUrl: "data:image/svg+xml;base64,sample",
-        maskUrl: "data:image/png;base64,mask",
-        prompt: "Swap hand with robotic cybernetic arm",
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.imageUrl).toContain("data:image/svg+xml;base64,");
-    });
-
-    it("estimates depth map with 16-bit mock grayscale SVG", async () => {
-      const res = await mock.estimateDepth({
-        imageUrl: "https://example.com/frame.png",
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.depthMapUrl).toContain("data:image/svg+xml;base64,");
-    });
-
-    it("removes background with mock cutout SVG", async () => {
-      const res = await mock.removeBackground({
-        imageUrl: "https://example.com/frame.png",
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.cutoutImageUrl).toContain("data:image/svg+xml;base64,");
-    });
-
-    it("generates mock video transition", async () => {
-      const res = await mock.generateVideo({
-        startImageUrl: "https://example.com/frame1.png",
-        endImageUrl: "https://example.com/frame2.png",
-        durationSeconds: 5,
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.videoUrl).toContain("video-transition-5s.mp4");
-      expect(res.durationSeconds).toBe(5);
-    });
-
-    it("generates mock Foley audio", async () => {
-      const res = await mock.generateFoley({
-        prompt: "Rain hitting asphalt with distant thunder",
-        durationSeconds: 5,
-      });
-      expect(res.provider).toBe("mock");
-      expect(res.audioUrl).toContain("foley-audio-5s.mp3");
-      expect(res.durationSeconds).toBe(5);
-    });
-  });
 
   // =========================================================================
   // 3. Fal.ai Adapter Unit Tests
@@ -395,7 +325,6 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
         falAdapter: new FalProviderAdapter(mockFetch),
         replicateAdapter: new ReplicateProviderAdapter(mockFetch),
       });
-      registry.setMockMode(false);
 
       const result = await registry.generateImage({
         prompt: "Dramatic portrait with golden lighting",
@@ -439,7 +368,6 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
         falAdapter: new FalProviderAdapter(mockFetch),
         replicateAdapter: new ReplicateProviderAdapter(mockFetch),
       });
-      registry.setMockMode(false);
 
       await expect(
         registry.generateImage({ prompt: "impossible frame", fetchFn: mockFetch })
@@ -483,7 +411,6 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
         falAdapter: new FalProviderAdapter(mockFetch),
         replicateAdapter: new ReplicateProviderAdapter(mockFetch),
       });
-      registry.setMockMode(false);
 
       // Force-trip Fal circuit
       registry.getCircuitBreaker().recordFailure("fal", new Error("pre-trip 1"));
@@ -506,52 +433,67 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
         title: "Telemetry AI Providers Project",
       });
 
+      Object.assign(process.env, providerStub().env());
       const registry = new AIProviderRegistry();
-      registry.setMockMode(true);
-
       const result = await registry.generateImage({
         prompt: "Log telemetry test",
         projectId: project.id,
       });
 
-      expect(result.provider).toBe("mock");
+      expect(result.provider).toBe("fal");
+      expect(result.model).toBe("fal-ai/flux-pro");
 
       const logs = await prisma.providerUsageLog.findMany({
         where: { projectId: project.id },
       });
 
-      expect(logs.length).toBeGreaterThanOrEqual(1);
-      const log = logs.find((l) => l.operation === "tile_image");
-      expect(log).toBeDefined();
-      expect(log?.provider).toBe("mock");
-      expect(log?.success).toBe(true);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({ operation: "tile_image", provider: "fal", success: true });
     });
 
-    it("verifies global standalone helper functions work seamlessly in default mock environment", async () => {
-      const imgRes = await executeImageGeneration({ prompt: "Standalone Image Test" });
-      expect(imgRes.provider).toBe("mock");
+    it("runs all seven standalone helpers over HTTP and gets real media back", async () => {
+      Object.assign(process.env, providerStub().env());
+      const imgRes = await executeImageGeneration({ prompt: "Standalone Image Test", width: 640, height: 360 });
+      expect(imgRes.provider).toBe("fal");
+      const tile = await sharp(dataUrlBytes(imgRes.imageUrl)).metadata();
+      expect([tile.format, tile.width, tile.height]).toEqual(["png", 640, 360]);
 
       const upscaleRes = await executeTileUpscale({ imageUrl: imgRes.imageUrl, scaleFactor: 2 });
-      expect(upscaleRes.provider).toBe("mock");
+      expect(upscaleRes.provider).toBe("fal");
+      const upscaled = await sharp(dataUrlBytes(upscaleRes.imageUrl)).metadata();
+      expect([upscaled.width, upscaled.height]).toEqual([1280, 720]);
 
+      const mask = await sharp({ create: { width: 640, height: 360, channels: 3, background: "#ffffff" } }).png().toBuffer();
       const inpaintRes = await executeTileInpaint({
         imageUrl: imgRes.imageUrl,
-        maskUrl: "data:image/png;base64,mask",
+        maskUrl: `data:image/png;base64,${mask.toString("base64")}`,
         prompt: "Fix hand",
       });
-      expect(inpaintRes.provider).toBe("mock");
+      expect(inpaintRes.provider).toBe("fal");
+      expect((await sharp(dataUrlBytes(inpaintRes.imageUrl)).metadata()).width).toBe(640);
 
       const depthRes = await executeDepthEstimation({ imageUrl: imgRes.imageUrl });
-      expect(depthRes.provider).toBe("mock");
+      expect(depthRes.provider).toBe("fal");
+      expect((await sharp(dataUrlBytes(depthRes.depthMapUrl)).metadata()).width).toBe(640);
 
       const bgRes = await executeBackgroundRemoval({ imageUrl: imgRes.imageUrl });
-      expect(bgRes.provider).toBe("mock");
+      expect(bgRes.provider).toBe("fal");
+      const cutoutStats = await sharp(dataUrlBytes(bgRes.cutoutImageUrl)).stats();
+      expect(cutoutStats.channels).toHaveLength(4);
+      expect(cutoutStats.channels[3].min).toBe(0);
+      expect(cutoutStats.channels[3].max).toBe(255);
 
-      const videoRes = await executeVideoGeneration({ startImageUrl: imgRes.imageUrl });
-      expect(videoRes.provider).toBe("mock");
+      const videoRes = await executeVideoGeneration({ startImageUrl: imgRes.imageUrl, durationSeconds: 1 });
+      expect(videoRes.provider).toBe("fal");
+      expect(dataUrlBytes(videoRes.videoUrl).subarray(4, 8).toString("latin1")).toBe("ftyp");
 
-      const foleyRes = await executeFoleyGeneration({ prompt: "Footsteps on gravel" });
-      expect(foleyRes.provider).toBe("mock");
+      const foleyRes = await executeFoleyGeneration({ prompt: "Footsteps on gravel", durationSeconds: 1 });
+      expect(foleyRes.provider).toBe("fal");
+      expect(dataUrlBytes(foleyRes.audioUrl).subarray(0, 4).toString("latin1")).toBe("RIFF");
+
+      expect(providerStub().requests.map((r) => [r.provider, r.status, r.authorized])).toEqual(
+        Array.from({ length: 7 }, () => ["fal", 200, true])
+      );
     });
   });
 });

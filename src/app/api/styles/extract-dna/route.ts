@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { extractStyleDna } from "@/lib/ai/llm-client";
+import { AIProviderNotConfiguredError, LlmProvidersFailedError } from "@/lib/ai/errors";
 
 const ExtractDnaRequestSchema = z.object({
   imageUrl: z.string().min(1, "imageUrl is required"),
@@ -54,17 +55,10 @@ export async function POST(req: NextRequest | Request) {
     );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    const isUpstream =
-      message.toLowerCase().includes("upstream") ||
-      message.toLowerCase().includes("provider") ||
-      message.toLowerCase().includes("openai") ||
-      message.toLowerCase().includes("anthropic") ||
-      message.toLowerCase().includes("rate limit") ||
-      message.toLowerCase().includes("api key");
+    let status = 500;
+    if (error instanceof AIProviderNotConfiguredError) status = 503;
+    else if (error instanceof LlmProvidersFailedError) status = 502;
 
-    return NextResponse.json(
-      { error: message },
-      { status: isUpstream ? 502 : 500 }
-    );
+    return NextResponse.json({ error: message }, { status });
   }
 }

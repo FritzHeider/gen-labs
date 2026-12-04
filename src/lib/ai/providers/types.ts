@@ -1,4 +1,4 @@
-export type AIProviderName = "fal" | "replicate" | "mock";
+export type AIProviderName = "fal" | "replicate";
 
 export type AIOperation =
   | "tile_image"
@@ -197,6 +197,8 @@ export interface GenerateFoleyResult {
 // ---------------------------------------------------------------------------
 export interface AIProviderAdapter {
   readonly name: AIProviderName;
+  /** True when the credentials this adapter needs are present. Unconfigured adapters are never called. */
+  isConfigured(): boolean;
   generateImage(options: GenerateImageOptions): Promise<GenerateImageResult>;
   upscaleTile(options: UpscaleTileOptions): Promise<UpscaleTileResult>;
   inpaintTile(options: InpaintTileOptions): Promise<InpaintTileResult>;

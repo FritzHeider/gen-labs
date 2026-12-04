@@ -7,7 +7,8 @@ import {
   listAssetLockerItems,
   updateAssetLockerItem,
 } from "@/lib/db/repositories/asset-locker-repository";
-import { executeBackgroundRemoval } from "@/lib/ai/providers/registry";
+import { AIProviderEndpointError, AIProviderNotConfiguredError } from "@/lib/ai/errors";
+import { assertImageProviderConfigured, executeBackgroundRemoval } from "@/lib/ai/providers/registry";
 import { AIProviderName } from "@/lib/ai/providers/types";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import {
@@ -161,6 +162,11 @@ export async function removeAssetBackground(
 ): Promise<{ asset: AssetDto; cutout: Extract<CutoutOutcome, { status: "completed" }> }> {
   const record = await getAssetLockerItemById(assetId);
   if (!record) throw notFound(assetId);
+  try {
+    assertImageProviderConfigured();
+  } catch (error: unknown) {
+    throw new AssetRequestError(503, `Background removal is unavailable: ${errorMessage(error)}`);
+  }
   const mediaStore = options?.mediaStore ?? getMediaStore();
 
   // Providers cannot reach files in our own media store, so those travel inline as a data: URI.
@@ -188,6 +194,12 @@ export async function removeAssetBackground(
       preferredProvider: options?.preferredProvider,
     });
   } catch (error: unknown) {
+    if (error instanceof AIProviderNotConfiguredError) {
+      throw new AssetRequestError(503, `Background removal is unavailable: ${error.message}`);
+    }
+    if (error instanceof AIProviderEndpointError) {
+      throw new AssetRequestError(500, error.message);
+    }
     throw new AssetRequestError(502, `Background removal failed: ${errorMessage(error)}`);
   }
 

@@ -16,6 +16,7 @@ import { gridStreamManager, isTerminalGridEvent } from "@/lib/grids";
 import { createAsset, removeAssetBackground, updateAsset, AssetRequestError } from "@/lib/assets";
 import * as assetRepository from "@/lib/db/repositories/asset-locker-repository";
 import { aiRegistry } from "@/lib/ai/providers/registry";
+import { useProviderStub } from "../support/provider-env";
 import { LocalMediaStore } from "@/lib/storage/media-store";
 
 const MEDIA_ROOT = path.join(process.cwd(), "public", "media");
@@ -82,18 +83,16 @@ describe("Asset Locker API (task 3.2)", () => {
 
   beforeEach(async () => {
     process.env = { ...originalEnv };
-    process.env.MOCK_LLM = "true";
-    process.env.MOCK_AI_PROVIDERS = "true";
-    aiRegistry.setMockMode(true);
     gridStreamManager.resetAll();
     const project = await createProject({ title: "Asset Locker Test Project" });
     projectId = project.id;
     createdProjectIds.push(project.id);
   });
 
+  const providerStub = useProviderStub();
+
   afterEach(() => {
     process.env = { ...originalEnv };
-    aiRegistry.setMockMode(null);
     vi.restoreAllMocks();
   });
 
