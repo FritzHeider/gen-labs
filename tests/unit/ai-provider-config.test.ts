@@ -280,8 +280,7 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       expect(performance.now() - started).toBeLessThan(2000);
       expect(error).toBeInstanceOf(AIProviderTimeoutError);
       expect((error as Error).message).toBe("[Replicate] tile_image timed out after 150 ms");
-      // Under 2 s there is no room for a held create request: no header, the API answers at once
-      expect(prefer).toEqual([""]);
+      expect(prefer).toEqual(["wait=1"]);
       await vi.waitFor(() => expect(imageRequests()[0]?.closedByClient).toBe(true), { timeout: 2000 });
       // No prediction id was ever known, so there is nothing to cancel
       await sleep(100);
@@ -296,7 +295,7 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
 
     it("Replicate: the create wait leaves a margin before the deadline", () => {
       expect([500, 1999, 2000, 3000, 8000, 10_000, 45_000, 65_000, 120_000, 300_000].map(replicateCreateWaitSeconds)).toEqual([
-        null, null, 1, 1, 4, 5, 40, 60, 60, 60,
+        1, 1, 1, 1, 4, 5, 40, 60, 60, 60,
       ]);
     });
 

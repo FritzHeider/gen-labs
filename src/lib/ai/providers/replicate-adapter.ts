@@ -26,18 +26,17 @@ const CANCEL_TIMEOUT_MS = 5_000;
 const CREATE_WAIT_MARGIN_MS = 5_000;
 
 /**
- * Seconds for `Prefer: wait` on the create request, or `null` to send no such header.
+ * Seconds for `Prefer: wait` on the create request (the API accepts 1 to 60).
  *
  * Replicate holds the create request for that long before it answers with an unfinished
  * prediction. The hold must end before our deadline: only then is the prediction id known while
  * there is still time to poll and, at the deadline, to cancel. The margin is 5 s, or half the
- * deadline when that is shorter. When less than one whole second of hold is left (deadline under
- * 2 s), no header is sent: the API then answers at once and the adapter polls.
+ * deadline when that is shorter. A deadline under 2 s leaves no room for a margin: the wait is
+ * then the 1 s minimum, and a prediction still running at the deadline is not cancelled.
  */
-export function replicateCreateWaitSeconds(timeoutMs: number): number | null {
+export function replicateCreateWaitSeconds(timeoutMs: number): number {
   const marginMs = Math.min(CREATE_WAIT_MARGIN_MS, timeoutMs / 2);
-  const seconds = Math.min(60, Math.floor((timeoutMs - marginMs) / 1000));
-  return seconds >= 1 ? seconds : null;
+  return Math.min(60, Math.max(1, Math.floor((timeoutMs - marginMs) / 1000)));
 }
 
 /** Waits `ms`, or rejects with the signal's reason as soon as it is aborted. */
@@ -123,7 +122,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
           headers: {
             Authorization: `Bearer ${apiKey}`,
             "Content-Type": "application/json",
-            ...(waitSeconds === null ? {} : { Prefer: `wait=${waitSeconds}` }),
+            Prefer: `wait=${waitSeconds}`,
           },
           body: JSON.stringify({ input }),
           signal,
