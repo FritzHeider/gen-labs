@@ -51,6 +51,18 @@ export function getContentType(filePathOrKey: string): string {
   return MIME_TYPES[ext] || 'application/octet-stream';
 }
 
+/** Error thrown by a media store's `get` when the key does not exist (or must not be read). */
+export class MediaNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MediaNotFoundError';
+  }
+}
+
+export function isMediaNotFoundError(err: unknown): boolean {
+  return err instanceof MediaNotFoundError || (err instanceof Error && err.name === 'MediaNotFoundError');
+}
+
 function sanitizeKey(key: string): string {
   if (key.includes('..')) {
     throw new Error(`Directory traversal detected in storage key: "${key}"`);
@@ -81,7 +93,8 @@ export class LocalMediaStore implements MediaStore {
     const safeKey = sanitizeKey(key);
     const fullPath = path.resolve(this.rootDir, safeKey);
     // Boundary check against directory traversal
-    if (!fullPath.startsWith(this.rootDir)) {
+    // (rootDir + separator, so a sibling such as "media-old" does not pass as "media")
+    if (fullPath !== this.rootDir && !fullPath.startsWith(this.rootDir + path.sep)) {
       throw new Error(`Access denied: key "${key}" resolves outside storage root`);
     }
     return fullPath;
@@ -119,14 +132,27 @@ export class LocalMediaStore implements MediaStore {
     };
   }
 
+  /** True when the file's real location (symlinks followed) is still inside the storage root. */
+  private async isInsideRoot(fullPath: string): Promise<boolean> {
+    const [realRoot, realPath] = await Promise.all([
+      fs.promises.realpath(this.rootDir),
+      fs.promises.realpath(fullPath),
+    ]);
+    return realPath.startsWith(realRoot + path.sep);
+  }
+
   async get(key: string): Promise<Buffer> {
     const fullPath = this.resolvePath(key);
     try {
+      // A symlink placed inside the media directory must not expose files outside it.
+      if (!(await this.isInsideRoot(fullPath))) {
+        throw new MediaNotFoundError(`File not found in local media store: ${key}`);
+      }
       return await fs.promises.readFile(fullPath);
     } catch (err: unknown) {
       const error = err as NodeJS.ErrnoException;
-      if (error.code === 'ENOENT') {
-        throw new Error(`File not found in local media store: ${key}`);
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EISDIR') {
+        throw new MediaNotFoundError(`File not found in local media store: ${key}`);
       }
       throw err;
     }
@@ -268,7 +294,7 @@ export class S3MediaStore implements MediaStore {
     } catch (err: unknown) {
       const error = err as { name?: string; message?: string };
       if (error.name === 'NoSuchKey' || error.name === 'NotFound') {
-        throw new Error(`File not found in S3 media store: ${safeKey}`);
+        throw new MediaNotFoundError(`File not found in S3 media store: ${safeKey}`);
       }
       throw err;
     }
