@@ -9,7 +9,6 @@ import {
   AssetLockerToken,
 } from "@/lib/ai/prompts";
 import { generateStructuredCompletion, LlmProvider } from "@/lib/ai/llm-client";
-import { getCustomPresetById } from "@/lib/db/repositories/preset-repository";
 import { getAssetLockerItemById } from "@/lib/db/repositories/asset-locker-repository";
 import { getGridById, updateGridStatus } from "@/lib/db/repositories/grid-repository";
 import { updateFrameByGridAndIndex } from "@/lib/db/repositories/frame-repository";
@@ -18,9 +17,11 @@ import { executeImageGeneration } from "@/lib/ai/providers/registry";
 import { AIProviderName } from "@/lib/ai/providers/types";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { getLutPreset, LUT_PRESET_NAMES, LutPresetName } from "@/lib/media/lut-presets";
-import { applyLutToImage } from "@/lib/media/cube-lut";
+import { applyLutToImage, parseCubeLut, CubeLut } from "@/lib/media/cube-lut";
 import { generateContactSheet } from "@/lib/media/image-processor";
 import { gridStreamManager } from "./grid-events";
+import { AssetLoadOptions, HostResolver, loadAssetBytes } from "./image-source";
+import { GridRequestError, resolveCustomPresetSlots } from "./presets";
 import {
   GenerateGridRequest,
   getDimensionsForAspectRatio,
@@ -34,70 +35,78 @@ export interface GridPlanResult {
   estimatedUsd: number;
 }
 
+/**
+ * Resolves up to 3 persistent Asset Locker items into director tokens.
+ * Throws GridRequestError 404 when an ID does not exist.
+ */
+export async function resolveAssetLockerTokens(tokenIds: string[]): Promise<AssetLockerToken[]> {
+  if (tokenIds.length > 3) {
+    throw new GridRequestError(400, "At most 3 asset locker tokens can be used per grid");
+  }
+  const tokens: AssetLockerToken[] = [];
+  for (const id of tokenIds) {
+    const item = await getAssetLockerItemById(id);
+    if (!item) {
+      throw new GridRequestError(404, `Asset locker item "${id}" not found`);
+    }
+
+    let visualDnaStr = item.lockedVisualDna;
+    try {
+      const parsed: unknown = JSON.parse(item.lockedVisualDna);
+      if (typeof parsed === "object" && parsed !== null) {
+        visualDnaStr = JSON.stringify(parsed);
+      }
+    } catch {
+      // lockedVisualDna is free text rather than JSON: pass it to the director verbatim
+    }
+
+    const validCategory =
+      item.category === "character" ||
+      item.category === "mascot" ||
+      item.category === "product" ||
+      item.category === "style_dna"
+        ? item.category
+        : "character";
+
+    tokens.push({
+      name: item.name,
+      type: validCategory,
+      visual_dna: visualDnaStr,
+      trigger_token: item.name.toLowerCase().replace(/\s+/g, "_"),
+    });
+  }
+  return tokens;
+}
+
 export async function generateStructuredGridPlan(
   options: GenerateGridRequest,
   extra?: {
     preferredProvider?: "openai" | "anthropic";
     fetchFn?: typeof fetch;
     model?: string;
+    /** Slots already resolved by the caller (skips the preset lookup). */
+    customSlots?: CustomPresetSlot[];
+    /** Tokens already resolved by the caller (skips the asset locker lookup). */
+    assetTokens?: AssetLockerToken[];
   }
 ): Promise<GridPlanResult> {
-  // 1. Resolve custom preset slots if customPresetId provided
-  let customSlots: CustomPresetSlot[] | undefined;
-  if (options.customPresetId) {
-    const preset = await getCustomPresetById(options.customPresetId);
-    if (preset && preset.slotsJson) {
-      try {
-        const parsed = JSON.parse(preset.slotsJson);
-        if (Array.isArray(parsed)) {
-          customSlots = parsed.map((item, idx) => ({
-            frame_index: item.frame_index ?? item.slot ?? idx + 1,
-            shot_type: item.shot_type ?? item.role ?? item.label ?? `Custom Shot ${idx + 1}`,
-            lens_and_camera: item.lens_and_camera ?? item.lens ?? "50mm prime, f/2.8",
-            focal_length_mm: item.focal_length_mm ?? (item.lens ? parseInt(item.lens, 10) || 50 : 50),
-            aperture: item.aperture ?? "f/2.8",
-            notes: item.notes ?? item.motion_cue ?? item.lighting ?? undefined,
-          }));
-        }
-      } catch {
-        // Non-fatal if invalid JSON stored
-      }
-    }
+  // 1. Resolve custom preset slots: a custom preset always drives the "custom" workflow
+  if (options.workflowPreset === "custom" && !options.customPresetId) {
+    throw new GridRequestError(400, 'workflowPreset "custom" requires customPresetId');
   }
+  let customSlots: CustomPresetSlot[] | undefined = extra?.customSlots;
+  if (!customSlots && options.customPresetId) {
+    customSlots = await resolveCustomPresetSlots(options.customPresetId);
+  }
+  const usesCustomPreset = Boolean(customSlots);
 
   // 2. Resolve persistent asset locker tokens if IDs provided (up to 3)
-  let assetTokens: AssetLockerToken[] | undefined;
-  if (options.assetLockerTokenIds && options.assetLockerTokenIds.length > 0) {
-    assetTokens = [];
-    for (const id of options.assetLockerTokenIds.slice(0, 3)) {
-      const item = await getAssetLockerItemById(id);
-      if (item) {
-        let visualDnaStr = item.lockedVisualDna;
-        try {
-          const parsed = JSON.parse(item.lockedVisualDna);
-          if (typeof parsed === "object" && parsed !== null) {
-            visualDnaStr = JSON.stringify(parsed);
-          }
-        } catch {
-          // Keep raw string
-        }
-
-        const validCategory =
-          item.category === "character" ||
-          item.category === "mascot" ||
-          item.category === "product" ||
-          item.category === "style_dna"
-            ? item.category
-            : "character";
-
-        assetTokens.push({
-          name: item.name,
-          type: validCategory,
-          visual_dna: visualDnaStr,
-          trigger_token: item.name.toLowerCase().replace(/\s+/g, "_"),
-        });
-      }
-    }
+  let assetTokens: AssetLockerToken[] | undefined = extra?.assetTokens;
+  if (!assetTokens && options.assetLockerTokenIds && options.assetLockerTokenIds.length > 0) {
+    assetTokens = await resolveAssetLockerTokens(options.assetLockerTokenIds);
+  }
+  if (assetTokens && assetTokens.length === 0) {
+    assetTokens = undefined;
   }
 
   // 3. Assemble director prompt input
@@ -105,7 +114,7 @@ export async function generateStructuredGridPlan(
     user_prompt: options.userPrompt,
     reference_image: options.referenceImageUrl,
     anchor_slot: options.anchorSlot ?? 5,
-    workflow_preset: options.workflowPreset ?? "cinematic_default",
+    workflow_preset: usesCustomPreset ? "custom" : options.workflowPreset ?? "cinematic_default",
     custom_preset_slots: customSlots,
     asset_locker_tokens: assetTokens,
     color_lut: options.colorLut ?? "Natural",
@@ -150,236 +159,327 @@ export interface TileGenerationOptions {
   preferredProvider?: AIProviderName;
   fetchFn?: typeof fetch;
   mediaStore?: MediaStore;
+  /** Hostname resolver used for the public-host check on remote image URLs. */
+  resolveHost?: HostResolver;
+}
+
+export interface GridGenerationOutcome {
+  gridId: string;
+  status: "completed" | "failed";
+  failedFrameIndexes: number[];
+  compositeGridUrl?: string;
+  message?: string;
+}
+
+const MAX_LUT_BYTES = 5 * 1024 * 1024;
+const INT32_MAX = 2_147_483_647;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * Resolves an image payload (data URL, remote URL, local media path) into a Sharp-compatible Buffer.
+ * Loads an image (data URL, /media path or public https URL), verifies it decodes, and returns it
+ * cover-fitted to the exact tile dimensions as PNG (lossless working format for LUT grading).
  */
-async function resolveImageBuffer(
+async function loadTileSource(
   imageUrl: string,
-  fetchFn: typeof fetch = fetch,
-  mediaStore: MediaStore = getMediaStore()
+  dimensions: { width: number; height: number },
+  loadOptions: AssetLoadOptions,
+  what: string
 ): Promise<Buffer> {
-  if (imageUrl.startsWith("data:")) {
-    const commaIdx = imageUrl.indexOf(",");
-    if (commaIdx !== -1) {
-      const base64Str = imageUrl.slice(commaIdx + 1);
-      const rawBuf = Buffer.from(base64Str, "base64");
-      return sharp(rawBuf).png().toBuffer();
-    }
-  }
-
-  if (imageUrl.startsWith("http://") || imageUrl.startsWith("https://")) {
-    try {
-      const resp = await fetchFn(imageUrl);
-      if (resp.ok) {
-        const arrayBuf = await resp.arrayBuffer();
-        const rawBuf = Buffer.from(arrayBuf);
-        return await sharp(rawBuf).png().toBuffer();
-      }
-    } catch {
-      // Fall through to mock buffer if network fetch fails (e.g. offline tests)
-    }
-
-    const placeholderSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"><rect width="100%" height="100%" fill="#1e293b"/><text x="50%" y="50%" fill="#38bdf8" font-size="32" text-anchor="middle">Reference Anchor Image</text></svg>`;
-    return await sharp(Buffer.from(placeholderSvg)).png().toBuffer();
-  }
-
-  if (imageUrl.startsWith("/media/")) {
-    const key = imageUrl.replace(/^\/media\//, "");
-    try {
-      const fileBuf = await mediaStore.get(key);
-      return await sharp(fileBuf).png().toBuffer();
-    } catch {
-      // Fall through
-    }
-  }
-
+  const bytes = await loadAssetBytes(imageUrl, loadOptions);
   try {
-    return await sharp(Buffer.from(imageUrl)).png().toBuffer();
-  } catch {
-    const placeholderSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"><rect width="100%" height="100%" fill="#1e293b"/></svg>`;
-    return await sharp(Buffer.from(placeholderSvg)).png().toBuffer();
+    return await sharp(bytes)
+      .rotate()
+      .resize(dimensions.width, dimensions.height, { fit: "cover", position: "centre" })
+      .png()
+      .toBuffer();
+  } catch (error: unknown) {
+    throw new Error(`${what} is not a decodable image (${errorMessage(error)})`);
   }
 }
 
 /**
- * Executes concurrent tile generation across all 9 grid slots, applies LUT grading if requested,
- * saves tiles and 3×3 master contact sheet to media storage, and emits progressive SSE events.
+ * Resolves the pixel LUT for a grid: an uploaded `.cube` file (customLutUrl) wins, otherwise a
+ * built-in preset matching colorLut. Other colorLut values (free-form film stocks such as
+ * "Kodak Portra 400") are handled by the director prompt only and return null here.
+ */
+async function resolveGridLut(
+  grid: { colorLut: string | null; customLutUrl: string | null },
+  loadOptions: AssetLoadOptions
+): Promise<CubeLut | null> {
+  if (grid.customLutUrl) {
+    const bytes = await loadAssetBytes(grid.customLutUrl, { ...loadOptions, maxBytes: MAX_LUT_BYTES });
+    try {
+      return parseCubeLut(bytes.toString("utf8"));
+    } catch (error: unknown) {
+      throw new Error(`Custom LUT "${grid.customLutUrl}" is not a valid .cube file (${errorMessage(error)})`);
+    }
+  }
+
+  const lutName = grid.colorLut?.trim().toLowerCase().replace(/[\s&-]+/g, "_");
+  if (lutName && lutName !== "natural" && (LUT_PRESET_NAMES as readonly string[]).includes(lutName)) {
+    return getLutPreset(lutName as LutPresetName, 17);
+  }
+  return null;
+}
+
+async function failGrid(
+  gridId: string,
+  message: string,
+  failedFrameIndexes: number[]
+): Promise<GridGenerationOutcome> {
+  try {
+    await updateGridStatus(gridId, "failed");
+  } catch (error: unknown) {
+    console.error(`Could not mark grid ${gridId} as failed:`, error);
+  }
+  gridStreamManager.publish(gridId, {
+    type: "grid_failed",
+    gridId,
+    status: "failed",
+    message,
+    failedFrameIndexes,
+    failedAt: new Date().toISOString(),
+  });
+  return { gridId, status: "failed", failedFrameIndexes, message };
+}
+
+/**
+ * Marks a grid as failed and publishes the terminal `grid_failed` event. Used when generation
+ * cannot start at all (for example the Grid Director call failed).
+ */
+export async function markGridFailed(gridId: string, message: string): Promise<GridGenerationOutcome> {
+  return failGrid(gridId, message, []);
+}
+
+/**
+ * Background worker for one grid: generates all 9 tiles concurrently (the anchor slot reuses the
+ * reference image), applies LUT grading, stores each tile as WebP at the grid's tile dimensions and
+ * stitches the 3×3 master contact sheet, publishing progressive SSE events along the way.
+ *
+ * Every tile reports its own outcome (`tile_completed` or `tile_failed`); the grid ends with exactly
+ * one terminal event: `grid_completed` (9/9 tiles and a stitched composite) or `grid_failed`.
+ * Generation failures are reported through events, the DB status and the returned outcome; the
+ * promise only rejects when the grid does not exist.
  */
 export async function startGridTileGeneration(
   gridId: string,
   options?: TileGenerationOptions
-): Promise<void> {
+): Promise<GridGenerationOutcome> {
   const grid = await getGridById(gridId);
   if (!grid) {
     throw new Error(`Grid not found: ${gridId}`);
   }
 
-  const mediaStore = options?.mediaStore ?? getMediaStore();
-  const fetchFn = options?.fetchFn ?? fetch;
-  const dimensions = getDimensionsForAspectRatio(grid.aspectRatio);
-
-  // Check if color LUT should be applied
-  const lutName = grid.colorLut?.toLowerCase().replace(/\s+/g, "_") as LutPresetName | undefined;
-  const shouldApplyLut =
-    lutName &&
-    lutName !== "natural" &&
-    LUT_PRESET_NAMES.includes(lutName as (typeof LUT_PRESET_NAMES)[number]);
-  const lutPreset = shouldApplyLut ? getLutPreset(lutName as LutPresetName, 17) : null;
+  gridStreamManager.markActive(gridId);
 
   try {
-    // Generate all 9 tiles concurrently
+    if (grid.frames.length !== 9) {
+      return await failGrid(
+        gridId,
+        `Grid has ${grid.frames.length} planned frames; exactly 9 are required to generate`,
+        []
+      );
+    }
+
+    const mediaStore = options?.mediaStore ?? getMediaStore();
+    const fetchFn = options?.fetchFn ?? fetch;
+    const loadOptions: AssetLoadOptions = { fetchFn, mediaStore, resolveHost: options?.resolveHost };
+    const dimensions = getDimensionsForAspectRatio(grid.aspectRatio);
+
+    let lut: CubeLut | null;
+    try {
+      lut = await resolveGridLut(grid, loadOptions);
+    } catch (error: unknown) {
+      return await failGrid(gridId, errorMessage(error), []);
+    }
+
     const tileBuffersByIndex = new Map<number, Buffer>();
 
-    await Promise.all(
+    const settled = await Promise.allSettled(
       grid.frames.map(async (frame) => {
         const frameIndex = frame.frameIndex;
-
-        // 1. Emit tile_started
-        gridStreamManager.publish(gridId, {
-          type: "tile_started",
-          gridId,
-          frameIndex,
-          gridCoordinate: frame.gridCoordinate,
-          timestamp: Date.now(),
-        });
-
-        let tileBuffer: Buffer;
-        let latencyMs = 0;
-        let estimatedUsd = 0;
-        let assignedSeed: number | undefined = frame.seed ?? undefined;
-
-        // 2. Check if this is the anchor reference slot and a reference image is present
-        if (frame.isAnchorReference && grid.referenceImageUrl) {
-          tileBuffer = await resolveImageBuffer(grid.referenceImageUrl, fetchFn, mediaStore);
-        } else {
-          // Generate new tile via AI Provider registry
-          const genResult = await executeImageGeneration({
-            prompt: frame.generationPrompt,
-            negativePrompt: undefined,
-            width: dimensions.width,
-            height: dimensions.height,
-            seed: frame.seed ?? undefined,
-            aspectRatio: grid.aspectRatio,
-            projectId: grid.projectId,
-            preferredProvider: options?.preferredProvider,
-            fetchFn,
+        try {
+          gridStreamManager.publish(gridId, {
+            type: "tile_started",
+            gridId,
+            frameIndex,
+            gridCoordinate: frame.gridCoordinate,
+            timestamp: Date.now(),
           });
 
-          tileBuffer = await resolveImageBuffer(genResult.imageUrl, fetchFn, mediaStore);
-          latencyMs = genResult.latencyMs;
-          estimatedUsd = genResult.estimatedUsd;
-          assignedSeed = genResult.seed ?? assignedSeed;
-        }
+          let workingTile: Buffer;
+          let latencyMs = 0;
+          let estimatedUsd = 0;
+          let assignedSeed: number | undefined = frame.seed ?? undefined;
 
-        // 3. Apply color LUT if specified
-        if (lutPreset) {
-          try {
-            tileBuffer = await applyLutToImage(tileBuffer, lutPreset);
-          } catch {
-            // Keep original buffer if LUT application fails
+          if (frame.isAnchorReference && grid.referenceImageUrl) {
+            // The anchor slot shows the user's reference image itself
+            workingTile = await loadTileSource(
+              grid.referenceImageUrl,
+              dimensions,
+              loadOptions,
+              "Reference image"
+            );
+          } else {
+            const genResult = await executeImageGeneration({
+              prompt: frame.generationPrompt,
+              negativePrompt: undefined,
+              width: dimensions.width,
+              height: dimensions.height,
+              seed: frame.seed ?? undefined,
+              aspectRatio: grid.aspectRatio,
+              projectId: grid.projectId,
+              preferredProvider: options?.preferredProvider,
+              fetchFn: options?.fetchFn,
+            });
+
+            workingTile = await loadTileSource(
+              genResult.imageUrl,
+              dimensions,
+              loadOptions,
+              `Generated image for slot ${frameIndex}`
+            );
+            latencyMs = genResult.latencyMs;
+            estimatedUsd = genResult.estimatedUsd;
+            if (
+              typeof genResult.seed === "number" &&
+              Number.isInteger(genResult.seed) &&
+              Math.abs(genResult.seed) <= INT32_MAX
+            ) {
+              assignedSeed = genResult.seed;
+            }
           }
+
+          if (lut) {
+            try {
+              workingTile = await applyLutToImage(workingTile, lut);
+            } catch (error: unknown) {
+              throw new Error(`Color LUT grading failed for slot ${frameIndex}: ${errorMessage(error)}`);
+            }
+          }
+
+          const tileBuffer = await sharp(workingTile).webp({ quality: 92 }).toBuffer();
+
+          const tileKey = `grids/${gridId}/frame_${frameIndex}.webp`;
+          const upload = await mediaStore.save(tileKey, tileBuffer, "image/webp");
+
+          await updateFrameByGridAndIndex(gridId, frameIndex, {
+            imageUrl: upload.url,
+            width: dimensions.width,
+            height: dimensions.height,
+            seed: assignedSeed,
+          });
+          tileBuffersByIndex.set(frameIndex, tileBuffer);
+
+          gridStreamManager.publish(gridId, {
+            type: "tile_completed",
+            gridId,
+            frameIndex,
+            gridCoordinate: frame.gridCoordinate,
+            imageUrl: upload.url,
+            width: dimensions.width,
+            height: dimensions.height,
+            latencyMs,
+            estimatedUsd,
+          });
+        } catch (error: unknown) {
+          const message = errorMessage(error);
+          gridStreamManager.publish(gridId, {
+            type: "tile_failed",
+            gridId,
+            frameIndex,
+            gridCoordinate: frame.gridCoordinate,
+            message,
+          });
+          throw error;
         }
-
-        // 4. Save tile image into media storage
-        const tileKey = `grids/${gridId}/frame_${frameIndex}.webp`;
-        const upload = await mediaStore.save(tileKey, tileBuffer, "image/webp");
-        tileBuffersByIndex.set(frameIndex, tileBuffer);
-
-        // 5. Update GridFrame in DB
-        await updateFrameByGridAndIndex(gridId, frameIndex, {
-          imageUrl: upload.url,
-          width: dimensions.width,
-          height: dimensions.height,
-          seed: assignedSeed,
-        });
-
-        // 6. Emit tile_completed
-        gridStreamManager.publish(gridId, {
-          type: "tile_completed",
-          gridId,
-          frameIndex,
-          gridCoordinate: frame.gridCoordinate,
-          imageUrl: upload.url,
-          width: dimensions.width,
-          height: dimensions.height,
-          latencyMs,
-          estimatedUsd,
-        });
       })
     );
 
-    // 7. Assemble 3×3 master contact sheet
-    const sortedTileBuffers: Buffer[] = [];
-    for (let i = 1; i <= 9; i++) {
-      const buf = tileBuffersByIndex.get(i);
-      if (buf) {
-        sortedTileBuffers.push(buf);
+    const failedFrameIndexes = grid.frames
+      .filter((_, idx) => settled[idx].status === "rejected")
+      .map((frame) => frame.frameIndex)
+      .sort((a, b) => a - b);
+
+    if (failedFrameIndexes.length > 0) {
+      const firstFailure = settled.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected"
+      );
+      return await failGrid(
+        gridId,
+        `${failedFrameIndexes.length} of 9 tiles failed (slots ${failedFrameIndexes.join(", ")}): ${errorMessage(
+          firstFailure?.reason
+        )}`,
+        failedFrameIndexes
+      );
+    }
+
+    // All 9 tiles exist: assemble the 3×3 master contact sheet in slot order
+    const sortedFrames = [...grid.frames].sort((a, b) => a.frameIndex - b.frameIndex);
+    const sortedTileBuffers = sortedFrames.map((frame) => {
+      const buffer = tileBuffersByIndex.get(frame.frameIndex);
+      if (!buffer) {
+        throw new Error(`Tile buffer for slot ${frame.frameIndex} is missing after generation`);
       }
-    }
-
-    if (sortedTileBuffers.length === 9) {
-      const project = await getProjectById(grid.projectId);
-      const compositeBuffer = await generateContactSheet(sortedTileBuffers, {
-        columns: 3,
-        rows: 3,
-        format: "webp",
-        header: {
-          studioBrand: project?.studioBrand || "GRIDFORGE STUDIO V2",
-          projectTitle: project?.title || "Master Visual Grid",
-          aspectRatio: grid.aspectRatio,
-          gridId: grid.id,
-        },
-        tileAnnotations: grid.frames.map((f) => ({
-          slot: f.frameIndex,
-          label: `Slot ${f.frameIndex}`,
-          shotType: f.shotType,
-          focalLength: `${f.focalLengthMm}mm`,
-          aperture: f.aperture,
-          cameraAngle: `${f.cameraAzimuthDeg}° / ${f.cameraElevationDeg}°`,
-        })),
-      });
-
-      const compositeKey = `grids/${gridId}/composite.webp`;
-      const compositeUpload = await mediaStore.save(compositeKey, compositeBuffer, "image/webp");
-      const meta = await sharp(compositeBuffer).metadata();
-
-      await updateGridStatus(gridId, "completed", compositeUpload.url);
-
-      gridStreamManager.publish(gridId, {
-        type: "composite_ready",
-        gridId,
-        compositeGridUrl: compositeUpload.url,
-        width: meta.width || dimensions.width * 3,
-        height: meta.height || dimensions.height * 3,
-      });
-
-      gridStreamManager.publish(gridId, {
-        type: "grid_completed",
-        gridId,
-        status: "completed",
-        compositeGridUrl: compositeUpload.url,
-        completedAt: new Date().toISOString(),
-      });
-    } else {
-      await updateGridStatus(gridId, "completed");
-      gridStreamManager.publish(gridId, {
-        type: "grid_completed",
-        gridId,
-        status: "completed",
-        compositeGridUrl: "",
-        completedAt: new Date().toISOString(),
-      });
-    }
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    await updateGridStatus(gridId, "failed");
-    gridStreamManager.publish(gridId, {
-      type: "error",
-      gridId,
-      message,
+      return buffer;
     });
-    throw error;
+
+    const project = await getProjectById(grid.projectId);
+    const compositeBuffer = await generateContactSheet(sortedTileBuffers, {
+      columns: 3,
+      rows: 3,
+      format: "webp",
+      header: {
+        studioBrand: project?.studioBrand || "GRIDFORGE STUDIO V2",
+        projectTitle: project?.title || "Master Visual Grid",
+        aspectRatio: grid.aspectRatio,
+        gridId: grid.id,
+      },
+      tileAnnotations: sortedFrames.map((f) => ({
+        slot: f.frameIndex,
+        label: `Slot ${f.frameIndex}`,
+        shotType: f.shotType,
+        focalLength: `${f.focalLengthMm}mm`,
+        aperture: f.aperture,
+        cameraAngle: `${f.cameraAzimuthDeg}° / ${f.cameraElevationDeg}°`,
+      })),
+    });
+
+    const compositeMeta = await sharp(compositeBuffer).metadata();
+    if (!compositeMeta.width || !compositeMeta.height) {
+      throw new Error("Stitched contact sheet has no readable dimensions");
+    }
+    const compositeKey = `grids/${gridId}/composite.webp`;
+    const compositeUpload = await mediaStore.save(compositeKey, compositeBuffer, "image/webp");
+
+    await updateGridStatus(gridId, "completed", compositeUpload.url);
+
+    gridStreamManager.publish(gridId, {
+      type: "composite_ready",
+      gridId,
+      compositeGridUrl: compositeUpload.url,
+      width: compositeMeta.width,
+      height: compositeMeta.height,
+    });
+
+    gridStreamManager.publish(gridId, {
+      type: "grid_completed",
+      gridId,
+      status: "completed",
+      compositeGridUrl: compositeUpload.url,
+      completedAt: new Date().toISOString(),
+    });
+
+    return {
+      gridId,
+      status: "completed",
+      failedFrameIndexes: [],
+      compositeGridUrl: compositeUpload.url,
+    };
+  } catch (error: unknown) {
+    return await failGrid(gridId, `Grid generation failed: ${errorMessage(error)}`, []);
   }
 }
