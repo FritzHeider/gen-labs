@@ -11,7 +11,7 @@ import {
   isImageProviderConfigured,
 } from "@/lib/ai/providers/registry";
 import { FalProviderAdapter } from "@/lib/ai/providers/fal-adapter";
-import { ReplicateProviderAdapter } from "@/lib/ai/providers/replicate-adapter";
+import { ReplicateProviderAdapter, replicateCreateWaitSeconds } from "@/lib/ai/providers/replicate-adapter";
 import { AIProviderFailoverError } from "@/lib/ai/providers/types";
 import { prisma } from "@/lib/db/prisma";
 import { createProject } from "@/lib/db/repositories/project-repository";
@@ -266,7 +266,7 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       expect(imageRequests()[0]).toMatchObject({ status: 200, closedByClient: false });
     });
 
-    it("Replicate: a held create request times out, and Prefer: wait is cut to the deadline", async () => {
+    it("Replicate: a held create request times out, and Prefer: wait ends before the deadline", async () => {
       process.env.AI_PROVIDER_TIMEOUT_MS = "150";
       providerStub().delay({ provider: "replicate", ms: 5000 });
       const prefer: string[] = [];
@@ -280,7 +280,8 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       expect(performance.now() - started).toBeLessThan(2000);
       expect(error).toBeInstanceOf(AIProviderTimeoutError);
       expect((error as Error).message).toBe("[Replicate] tile_image timed out after 150 ms");
-      expect(prefer).toEqual(["wait=1"]);
+      // Under 2 s there is no room for a held create request: no header, the API answers at once
+      expect(prefer).toEqual([""]);
       await vi.waitFor(() => expect(imageRequests()[0]?.closedByClient).toBe(true), { timeout: 2000 });
       // No prediction id was ever known, so there is nothing to cancel
       await sleep(100);
@@ -290,7 +291,62 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       await new ReplicateProviderAdapter(recordingFetch).generateImage({ prompt: "fine" });
       process.env.AI_PROVIDER_TIMEOUT_MS = "300000";
       await new ReplicateProviderAdapter(recordingFetch).generateImage({ prompt: "fine" });
-      expect(prefer.slice(1)).toEqual(["wait=45", "wait=60"]);
+      expect(prefer.slice(1)).toEqual(["wait=40", "wait=60"]);
+    });
+
+    it("Replicate: the create wait leaves a margin before the deadline", () => {
+      expect([500, 1999, 2000, 3000, 8000, 10_000, 45_000, 65_000, 120_000, 300_000].map(replicateCreateWaitSeconds)).toEqual([
+        null, null, 1, 1, 4, 5, 40, 60, 60, 60,
+      ]);
+    });
+
+    it("Replicate: a create request held for the Prefer: wait time still leaves time to cancel the running prediction", async () => {
+      // Like the real API in sync mode: the create request is held for the "Prefer: wait" seconds
+      // and then answered with the prediction, still running.
+      process.env.AI_PROVIDER_TIMEOUT_MS = "2500";
+      const calls: string[] = [];
+      const processing = {
+        id: "pred_slow",
+        status: "processing",
+        urls: {
+          get: "https://api.replicate.com/v1/predictions/pred_slow",
+          cancel: "https://api.replicate.com/v1/predictions/pred_slow/cancel",
+        },
+      };
+      const hold = (ms: number, signal?: AbortSignal | null) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, ms);
+          signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+        });
+      const syncModeFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/cancel")) {
+          calls.push("cancel");
+        } else if (init?.method === "POST") {
+          const prefer = new Headers(init.headers).get("Prefer") ?? "";
+          calls.push(`create ${prefer}`);
+          await hold(Number(prefer.split("=")[1]) * 1000 + 50, init.signal);
+        } else {
+          calls.push("poll");
+          await hold(20, init?.signal);
+        }
+        return { ok: true, status: 200, json: async () => processing, body: null } as unknown as Response;
+      }) as typeof fetch;
+      const adapter = new ReplicateProviderAdapter(syncModeFetch);
+      adapter.pollIntervalMs = 100;
+
+      const started = performance.now();
+      const error = await adapter.generateImage({ prompt: "cold start" }).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+      expect(error).toBeInstanceOf(AIProviderTimeoutError);
+      expect((error as Error).message).toBe("[Replicate] tile_image timed out after 2500 ms");
+      expect(elapsed).toBeGreaterThanOrEqual(2400);
+      expect(elapsed).toBeLessThan(4000);
+
+      await sleep(100);
+      expect(calls[0]).toBe("create wait=1");
+      expect(calls.filter((c) => c === "cancel")).toHaveLength(1);
+      expect(calls.filter((c) => c === "poll").length).toBeGreaterThan(1);
     });
 
     it("Replicate: a held poll times out and the running prediction gets one cancel request", async () => {

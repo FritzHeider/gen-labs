@@ -22,6 +22,23 @@ import { AIProviderTimeoutError } from "../errors";
 import { withProviderDeadline } from "./request-timeout";
 
 const CANCEL_TIMEOUT_MS = 5_000;
+/** Time kept between the end of the held create request and the deadline. */
+const CREATE_WAIT_MARGIN_MS = 5_000;
+
+/**
+ * Seconds for `Prefer: wait` on the create request, or `null` to send no such header.
+ *
+ * Replicate holds the create request for that long before it answers with an unfinished
+ * prediction. The hold must end before our deadline: only then is the prediction id known while
+ * there is still time to poll and, at the deadline, to cancel. The margin is 5 s, or half the
+ * deadline when that is shorter. When less than one whole second of hold is left (deadline under
+ * 2 s), no header is sent: the API then answers at once and the adapter polls.
+ */
+export function replicateCreateWaitSeconds(timeoutMs: number): number | null {
+  const marginMs = Math.min(CREATE_WAIT_MARGIN_MS, timeoutMs / 2);
+  const seconds = Math.min(60, Math.floor((timeoutMs - marginMs) / 1000));
+  return seconds >= 1 ? seconds : null;
+}
 
 /** Waits `ms`, or rejects with the signal's reason as soon as it is aborted. */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -97,15 +114,16 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
     try {
       return await withProviderDeadline("replicate", operation, async (signal, timeoutMs) => {
         const endpoint = `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
-        // Ask the API to hold the create request until the prediction is done, but not past our deadline.
-        const waitSeconds = Math.min(60, Math.max(1, Math.floor(timeoutMs / 1000)));
+        // Ask the API to hold the create request until the prediction is done, ending early
+        // enough that an unfinished prediction is known (and can be cancelled) before the deadline.
+        const waitSeconds = replicateCreateWaitSeconds(timeoutMs);
 
         const res = await fetchFn(endpoint, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${apiKey}`,
             "Content-Type": "application/json",
-            Prefer: `wait=${waitSeconds}`,
+            ...(waitSeconds === null ? {} : { Prefer: `wait=${waitSeconds}` }),
           },
           body: JSON.stringify({ input }),
           signal,
