@@ -96,9 +96,19 @@ export class LocalMediaStore implements MediaStore {
     const fullPath = this.resolvePath(safeKey);
     const parentDir = path.dirname(fullPath);
 
-    await fs.promises.mkdir(parentDir, { recursive: true });
     const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    await fs.promises.writeFile(fullPath, buffer);
+    // A concurrent delete() of the last sibling file removes the (then empty) parent directory.
+    // If that lands during mkdir or before writeFile, either fails with ENOENT, so create it again.
+    const maxAttempts = 5;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await fs.promises.mkdir(parentDir, { recursive: true });
+        await fs.promises.writeFile(fullPath, buffer);
+        break;
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || attempt >= maxAttempts) throw err;
+      }
+    }
 
     const resolvedContentType = contentType || getContentType(safeKey);
     return {

@@ -13,7 +13,8 @@ import { POST as generateGridPost } from "@/app/api/grids/generate/route";
 import { GET as getGridRoute } from "@/app/api/grids/[gridId]/route";
 import { prisma, createProject, createAssetLockerItem } from "@/lib/db";
 import { gridStreamManager, isTerminalGridEvent } from "@/lib/grids";
-import { createAsset, removeAssetBackground, AssetRequestError } from "@/lib/assets";
+import { createAsset, removeAssetBackground, updateAsset, AssetRequestError } from "@/lib/assets";
+import * as assetRepository from "@/lib/db/repositories/asset-locker-repository";
 import { aiRegistry } from "@/lib/ai/providers/registry";
 import { LocalMediaStore } from "@/lib/storage/media-store";
 
@@ -485,6 +486,102 @@ describe("Asset Locker API (task 3.2)", () => {
         expect(fs.existsSync(path.join(rootDir, "assets", asset.id, "reference.webp"))).toBe(true);
         expect(fs.existsSync(path.join(rootDir, "assets", asset.id, "cutout.png"))).toBe(true);
         expect(fs.existsSync(path.join(MEDIA_ROOT, "assets", asset.id))).toBe(false);
+      } finally {
+        await fs.promises.rm(rootDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("asset deleted while another request is still working on it", () => {
+    const assetDir = (id: string) => path.join(MEDIA_ROOT, "assets", id);
+
+    async function plainAsset(name: string) {
+      const { json } = await postAsset({
+        name,
+        category: "product",
+        referenceImageUrl: await pngDataUrl({ r: 200, g: 100, b: 50 }, 200, 200),
+        lockedVisualDna: "orange box",
+        autoRemoveBackground: false,
+      });
+      return json.data.id as string;
+    }
+
+    const deleteNow = async (id: string) => {
+      const res = await deleteAssetRoute(jsonRequest(`http://localhost:3000/api/assets/${id}`, "DELETE"), params(id));
+      expect(res.status).toBe(200);
+    };
+
+    it("remove-bg answers 404 and leaves no cutout when the asset is deleted during the provider call", async () => {
+      const id = await plainAsset("Race Cutout");
+      const cutoutImageUrl = await pngDataUrl({ r: 255, g: 0, b: 0 }, 200, 200, 0.5);
+      vi.spyOn(aiRegistry, "removeBackground").mockImplementation(async () => {
+        await deleteNow(id);
+        return { cutoutImageUrl, provider: "fal", model: "fal-ai/bria-rmbg", latencyMs: 1, estimatedUsd: 0 };
+      });
+
+      const res = await removeBgRoute(new Request(`http://localhost:3000/api/assets/${id}/remove-bg`, { method: "POST" }), params(id));
+      expect(res.status).toBe(404);
+      const error = (await res.json()).error as string;
+      expect(error).toBe(`Asset locker item "${id}" not found`);
+      expect(fs.existsSync(assetDir(id))).toBe(false);
+      expect(await prisma.assetLockerItem.findUnique({ where: { id } })).toBeNull();
+    });
+
+    it("PATCH with a new reference answers 404 and leaves no file when the asset is deleted before the row update", async () => {
+      const id = await plainAsset("Race Reference");
+      const originalSave = LocalMediaStore.prototype.save;
+      vi.spyOn(LocalMediaStore.prototype, "save").mockImplementation(async function (this: LocalMediaStore, ...args) {
+        // The DELETE completes (row and files gone) just before this request writes its new reference.
+        if (args[0] === `assets/${id}/reference.webp`) await deleteNow(id);
+        return originalSave.apply(this, args);
+      });
+
+      const res = await patchAssetRoute(
+        jsonRequest(`http://localhost:3000/api/assets/${id}`, "PATCH", {
+          name: "Renamed",
+          referenceImageUrl: await pngDataUrl({ r: 0, g: 0, b: 255 }, 300, 300),
+        }),
+        params(id)
+      );
+      expect(res.status).toBe(404);
+      expect((await res.json()).error).toBe(`Asset locker item "${id}" not found`);
+      expect(fs.existsSync(assetDir(id))).toBe(false);
+    });
+
+    it("PATCH of text fields answers 404 when the asset is deleted between lookup and update", async () => {
+      const id = await plainAsset("Race Rename");
+      const stored = await prisma.assetLockerItem.findUniqueOrThrow({ where: { id } });
+      await deleteNow(id);
+      // The service's existence check saw the row; the delete landed before its update.
+      vi.spyOn(assetRepository, "getAssetLockerItemById").mockResolvedValueOnce(stored);
+      await expect(updateAsset(id, { name: "Renamed" })).rejects.toMatchObject({
+        status: 404,
+        message: `Asset locker item "${id}" not found`,
+      });
+    });
+
+    it("two DELETEs sent together give one 200 and one 404, never a 500", async () => {
+      const id = await plainAsset("Race Double Delete");
+      const send = () => deleteAssetRoute(jsonRequest(`http://localhost:3000/api/assets/${id}`, "DELETE"), params(id));
+      const statuses = (await Promise.all([send(), send()])).map((res) => res.status).sort();
+      expect(statuses).toEqual([200, 404]);
+      expect(fs.existsSync(assetDir(id))).toBe(false);
+    });
+
+    it("a save racing the removal of its now-empty directory still writes the file", async () => {
+      const rootDir = await fs.promises.mkdtemp(path.join(MEDIA_ROOT, "tmp-race-"));
+      try {
+        const store = new LocalMediaStore({ rootDir });
+        for (let round = 0; round < 40; round++) {
+          await store.save("assets/x/reference.webp", Buffer.from("a"));
+          const [, saved] = await Promise.all([
+            store.delete("assets/x/reference.webp"),
+            store.save("assets/x/cutout.png", Buffer.from("b")),
+          ]);
+          expect(saved.key).toBe("assets/x/cutout.png");
+          expect(fs.existsSync(path.join(rootDir, "assets", "x", "cutout.png"))).toBe(true);
+          await store.delete("assets/x/cutout.png");
+        }
       } finally {
         await fs.promises.rm(rootDir, { recursive: true, force: true });
       }

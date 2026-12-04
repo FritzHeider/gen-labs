@@ -78,6 +78,33 @@ function notFound(assetId: string): AssetRequestError {
   return new AssetRequestError(404, `Asset locker item "${assetId}" not found`);
 }
 
+/** Prisma reports "the record to update or delete does not exist" with this code. */
+function isRecordGone(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "P2025";
+}
+
+/**
+ * Writes to an asset row that a concurrent DELETE may have removed since it was read. When the row
+ * is gone, the media files this operation wrote for it are removed again (nothing else would ever
+ * clean them up) and the caller gets the same 404 as for an asset that never existed.
+ */
+async function writeRowOrDiscard<T>(
+  assetId: string,
+  write: () => Promise<T>,
+  mediaStore: MediaStore,
+  writtenKeys: string[]
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error: unknown) {
+    if (!isRecordGone(error)) throw error;
+    for (const key of writtenKeys) {
+      await mediaStore.delete(key);
+    }
+    throw notFound(assetId);
+  }
+}
+
 /**
  * Loads a caller-supplied reference image, checks that it really is a raster image, and returns it
  * normalised: EXIF rotation applied, at most 2048px on the long edge, alpha kept, WebP encoded.
@@ -188,7 +215,12 @@ export async function removeAssetBackground(
   }
 
   const saved = await mediaStore.save(cutoutKey(assetId), cutoutPng, "image/png");
-  const updated = await updateAssetLockerItem(assetId, { cutoutImageUrl: versioned(saved.url) });
+  const updated = await writeRowOrDiscard(
+    assetId,
+    () => updateAssetLockerItem(assetId, { cutoutImageUrl: versioned(saved.url) }),
+    mediaStore,
+    [cutoutKey(assetId)]
+  );
   return {
     asset: toAssetDto(updated),
     cutout: { status: "completed", provider: result.provider, model: result.model },
@@ -249,19 +281,27 @@ export async function updateAsset(
   const mediaStore = options?.mediaStore ?? getMediaStore();
 
   let referenceImageUrl: string | undefined;
+  const writtenKeys: string[] = [];
   if (input.referenceImageUrl !== undefined) {
     const reference = await ingestReferenceImage(input.referenceImageUrl, { ...options, mediaStore });
     const saved = await mediaStore.save(referenceKey(assetId), reference.bytes, "image/webp");
+    writtenKeys.push(referenceKey(assetId));
     referenceImageUrl = versioned(saved.url);
     await mediaStore.delete(cutoutKey(assetId));
   }
 
-  const updated = await updateAssetLockerItem(assetId, {
-    ...(input.name !== undefined ? { name: input.name } : {}),
-    ...(input.category !== undefined ? { category: input.category } : {}),
-    ...(input.lockedVisualDna !== undefined ? { lockedVisualDna: input.lockedVisualDna } : {}),
-    ...(referenceImageUrl !== undefined ? { referenceImageUrl, cutoutImageUrl: null } : {}),
-  });
+  const updated = await writeRowOrDiscard(
+    assetId,
+    () =>
+      updateAssetLockerItem(assetId, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.category !== undefined ? { category: input.category } : {}),
+        ...(input.lockedVisualDna !== undefined ? { lockedVisualDna: input.lockedVisualDna } : {}),
+        ...(referenceImageUrl !== undefined ? { referenceImageUrl, cutoutImageUrl: null } : {}),
+      }),
+    mediaStore,
+    writtenKeys
+  );
   return toAssetDto(updated);
 }
 
@@ -271,7 +311,8 @@ export async function deleteAsset(assetId: string, options?: AssetServiceOptions
   if (!existing) throw notFound(assetId);
   const mediaStore = options?.mediaStore ?? getMediaStore();
 
-  await deleteAssetLockerItem(assetId);
+  // Two DELETEs for the same asset can both pass the lookup above; the loser gets a 404.
+  await writeRowOrDiscard(assetId, () => deleteAssetLockerItem(assetId), mediaStore, []);
   await mediaStore.delete(referenceKey(assetId));
   await mediaStore.delete(cutoutKey(assetId));
 }
