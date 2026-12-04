@@ -24,8 +24,24 @@ interface GridSlotState {
   aperture?: string;
   directorNote?: string;
   imageUrl?: string;
-  status: "idle" | "generating" | "completed" | "error";
+  status: "idle" | "generating" | "completed" | "failed";
+  errorMessage?: string;
   latencyMs?: number;
+}
+
+interface CustomPresetOption {
+  id: string;
+  name: string;
+  description: string;
+}
+
+interface PlannedFrame {
+  frame_index: number;
+  shot_type?: string;
+  lens_and_camera?: string;
+  focal_length_mm?: number;
+  aperture?: string;
+  director_note?: string;
 }
 
 const WORKFLOW_PRESETS = [
@@ -38,11 +54,13 @@ const WORKFLOW_PRESETS = [
   { id: "architectural_viz", label: "Architectural Viz (Exterior / Interior Golden Hour)" },
 ];
 
+const CUSTOM_PRESET_PREFIX = "custom:";
+
 const ASPECT_RATIOS = [
-  { id: "16:9", label: "16:9 Landscape" },
-  { id: "9:16", label: "9:16 Vertical / Shorts" },
-  { id: "1:1", label: "1:1 Square" },
-  { id: "2.39:1", label: "2.39:1 Anamorphic" },
+  { id: "16:9", label: "16:9 Landscape", css: "16 / 9" },
+  { id: "9:16", label: "9:16 Vertical / Shorts", css: "9 / 16" },
+  { id: "1:1", label: "1:1 Square", css: "1 / 1" },
+  { id: "2.39:1", label: "2.39:1 Anamorphic", css: "2.39 / 1" },
 ];
 
 const COLOR_LUTS = [
@@ -59,13 +77,63 @@ const DEFAULT_COORDINATES = [
   "(2,0)", "(2,1)", "(2,2)",
 ];
 
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body: unknown = await res.json();
+    if (body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+      const details =
+        "details" in body && body.details && typeof body.details === "object"
+          ? Object.values(body.details as Record<string, unknown>)
+              .flat()
+              .filter((item): item is string => typeof item === "string")
+          : [];
+      return details.length > 0 ? `${body.error}: ${details.join("; ")}` : body.error;
+    }
+  } catch {
+    // The response body is not JSON; report the HTTP status instead
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+/** Returns the studio's project ID, creating the first project when none exists yet. */
+async function ensureProjectId(): Promise<string> {
+  const listRes = await fetch("/api/projects");
+  if (!listRes.ok) {
+    throw new Error(await readApiError(listRes, "Could not load projects"));
+  }
+  const listJson = await listRes.json();
+  if (Array.isArray(listJson.data) && listJson.data.length > 0) {
+    return listJson.data[0].id as string;
+  }
+
+  const createRes = await fetch("/api/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "GridForge Default Studio",
+      description: "Primary workspace for 3x3 cinematic storyboard ideation",
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(await readApiError(createRes, "Could not create a project"));
+  }
+  const createJson = await createRes.json();
+  return createJson.data.id as string;
+}
+
 export default function StudioHomePage() {
   const [projectId, setProjectId] = useState<string>("");
   const [userPrompt, setUserPrompt] = useState(
     "Cinematic sci-fi explorer in textured hazard gear standing before an ancient humming monolith in a desolate obsidian canyon, anamorphic lens flares, volumetric fog, dramatic rim lighting"
   );
   const [workflowPreset, setWorkflowPreset] = useState("cinematic_default");
+  const [customPresets, setCustomPresets] = useState<CustomPresetOption[]>([]);
   const [aspectRatio, setAspectRatio] = useState("16:9");
+  const [gridAspectRatio, setGridAspectRatio] = useState("16:9");
   const [colorLut, setColorLut] = useState("Natural");
   const [referenceImageUrl, setReferenceImageUrl] = useState("");
   const [anchorSlot, setAnchorSlot] = useState(5);
@@ -87,22 +155,48 @@ export default function StudioHomePage() {
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  // Bootstrap a default test project if none selected
+  // Load the studio project and the saved custom workflow presets
   useEffect(() => {
-    async function initProject() {
-      try {
-        const res = await fetch("/api/projects");
-        if (res.ok) {
-          const json = await res.json();
-          if (json.data && json.data.length > 0) {
-            setProjectId(json.data[0].id);
-          }
-        }
-      } catch {
-        // Ignored in offline preview
+    let cancelled = false;
+
+    ensureProjectId()
+      .then((id) => {
+        if (!cancelled) setProjectId(id);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setErrorMessage(`Studio project unavailable: ${describeError(err)}`);
+      });
+
+    (async () => {
+      const res = await fetch("/api/presets");
+      if (!res.ok) {
+        throw new Error(await readApiError(res, "Could not load custom presets"));
       }
-    }
-    initProject();
+      const json = await res.json();
+      if (!cancelled && Array.isArray(json.data)) {
+        setCustomPresets(
+          json.data.map((p: CustomPresetOption) => ({
+            id: p.id,
+            name: p.name,
+            description: p.description,
+          }))
+        );
+      }
+    })().catch((err: unknown) => {
+      if (!cancelled) setErrorMessage(`Custom presets unavailable: ${describeError(err)}`);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Close the SSE connection when the page unmounts
+  useEffect(() => {
+    return () => {
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+    };
   }, []);
 
   const handleStartGeneration = async () => {
@@ -111,28 +205,47 @@ export default function StudioHomePage() {
       return;
     }
 
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+
     setIsGenerating(true);
     setErrorMessage(null);
     setCompositeUrl(null);
+    setActiveGridId(null);
+    setGridAspectRatio(aspectRatio);
     setGenerationStatus("Consulting AI Director & Planning 3×3 Grid...");
 
     // Reset slots to generating state
     setSlots((prev) =>
       prev.map((s) => ({
-        ...s,
+        frameIndex: s.frameIndex,
+        gridCoordinate: s.gridCoordinate,
         status: "generating",
-        imageUrl: undefined,
       }))
     );
 
+    const markUnfinishedSlotsIdle = () =>
+      setSlots((prev) =>
+        prev.map((s) => (s.status === "generating" ? { ...s, status: "idle" } : s))
+      );
+
     try {
-      // If no project exists yet, generate with fallback or auto-create project
+      let activeProjectId = projectId;
+      if (!activeProjectId) {
+        activeProjectId = await ensureProjectId();
+        setProjectId(activeProjectId);
+      }
+
+      const isCustomPreset = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
       const payload = {
-        projectId: projectId || "default-studio-project",
+        projectId: activeProjectId,
         userPrompt: userPrompt.trim(),
         referenceImageUrl: referenceImageUrl.trim() || undefined,
         anchorSlot,
-        workflowPreset,
+        workflowPreset: isCustomPreset ? "custom" : workflowPreset,
+        customPresetId: isCustomPreset
+          ? workflowPreset.slice(CUSTOM_PRESET_PREFIX.length)
+          : undefined,
         aspectRatio,
         colorLut,
       };
@@ -144,20 +257,20 @@ export default function StudioHomePage() {
       });
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(err.error || "Failed to start grid generation");
+        throw new Error(await readApiError(res, "Failed to start grid generation"));
       }
 
       const data = await res.json();
-      const gridId = data.gridId;
+      const gridId: string = data.gridId;
       setActiveGridId(gridId);
       setGenerationStatus("Director plan locked. Generating 9 tiles concurrently...");
 
       // Update slot metadata from plan
       if (data.plan && Array.isArray(data.plan.frames)) {
+        const plannedFrames: PlannedFrame[] = data.plan.frames;
         setSlots((prev) =>
-          prev.map((s, idx) => {
-            const planned = data.plan.frames[idx];
+          prev.map((s) => {
+            const planned = plannedFrames.find((f) => f.frame_index === s.frameIndex);
             if (!planned) return s;
             return {
               ...s,
@@ -172,81 +285,119 @@ export default function StudioHomePage() {
       }
 
       // Connect to Server-Sent Events stream
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-
-      const streamUrl = `/api/grids/${gridId}/stream`;
-      const sse = new EventSource(streamUrl);
+      const sse = new EventSource(data.streamUrl || `/api/grids/${gridId}/stream`);
       eventSourceRef.current = sse;
+      let finished = false;
 
-      sse.addEventListener("tile_started", (e) => {
-        try {
-          const event = JSON.parse(e.data);
-          setSlots((prev) =>
-            prev.map((s) =>
-              s.frameIndex === event.frameIndex ? { ...s, status: "generating" } : s
-            )
-          );
-        } catch {}
-      });
-
-      sse.addEventListener("tile_completed", (e) => {
-        try {
-          const event = JSON.parse(e.data);
-          setSlots((prev) =>
-            prev.map((s) =>
-              s.frameIndex === event.frameIndex
-                ? {
-                    ...s,
-                    status: "completed",
-                    imageUrl: event.imageUrl,
-                    latencyMs: event.latencyMs,
-                  }
-                : s
-            )
-          );
-        } catch {}
-      });
-
-      sse.addEventListener("composite_ready", (e) => {
-        try {
-          const event = JSON.parse(e.data);
-          setCompositeUrl(event.compositeGridUrl);
-          setGenerationStatus("Master 3×3 Contact Sheet Stitched!");
-        } catch {}
-      });
-
-      sse.addEventListener("grid_completed", () => {
-        setIsGenerating(false);
-        setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
+      const finish = () => {
+        finished = true;
         sse.close();
-      });
+        if (eventSourceRef.current === sse) {
+          eventSourceRef.current = null;
+        }
+        setIsGenerating(false);
+      };
 
-      sse.addEventListener("error", (e) => {
-        try {
-          // Check if data was attached
-          const event = (e as MessageEvent).data ? JSON.parse((e as MessageEvent).data) : null;
-          if (event && event.message) {
-            setErrorMessage(event.message);
+      // Parses one SSE payload; a malformed payload is a real fault and ends the stream visibly.
+      const handle = (eventName: string, apply: (event: Record<string, unknown>) => void) => {
+        sse.addEventListener(eventName, (e) => {
+          let event: Record<string, unknown>;
+          try {
+            event = JSON.parse((e as MessageEvent<string>).data);
+          } catch (err: unknown) {
+            setErrorMessage(`Received a malformed "${eventName}" event: ${describeError(err)}`);
+            setGenerationStatus("Stream error");
+            markUnfinishedSlotsIdle();
+            finish();
+            return;
           }
-        } catch {}
-        setIsGenerating(false);
-        sse.close();
+          apply(event);
+        });
+      };
+
+      handle("tile_started", (event) => {
+        setSlots((prev) =>
+          prev.map((s) =>
+            s.frameIndex === event.frameIndex && s.status !== "completed"
+              ? { ...s, status: "generating", errorMessage: undefined }
+              : s
+          )
+        );
       });
 
+      handle("tile_completed", (event) => {
+        setSlots((prev) =>
+          prev.map((s) =>
+            s.frameIndex === event.frameIndex
+              ? {
+                  ...s,
+                  status: "completed",
+                  errorMessage: undefined,
+                  imageUrl: event.imageUrl as string,
+                  latencyMs: event.latencyMs as number | undefined,
+                }
+              : s
+          )
+        );
+      });
+
+      handle("tile_failed", (event) => {
+        setSlots((prev) =>
+          prev.map((s) =>
+            s.frameIndex === event.frameIndex
+              ? { ...s, status: "failed", errorMessage: String(event.message ?? "Tile failed") }
+              : s
+          )
+        );
+      });
+
+      handle("composite_ready", (event) => {
+        setCompositeUrl(event.compositeGridUrl as string);
+        setGenerationStatus("Master 3×3 Contact Sheet Stitched!");
+      });
+
+      handle("grid_completed", () => {
+        setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
+        finish();
+      });
+
+      handle("grid_failed", (event) => {
+        const failed = Array.isArray(event.failedFrameIndexes)
+          ? (event.failedFrameIndexes as number[])
+          : [];
+        setErrorMessage(String(event.message ?? "Grid generation failed"));
+        setGenerationStatus(
+          failed.length > 0
+            ? `Grid generation failed (${failed.length} of 9 tiles failed)`
+            : "Grid generation failed"
+        );
+        markUnfinishedSlotsIdle();
+        finish();
+      });
+
+      // Transport-level failure only (server-sent failures arrive as tile_failed / grid_failed).
+      // EventSource reconnects on its own while readyState is CONNECTING; the stream replays state.
       sse.onerror = () => {
-        // SSE closed
-        setIsGenerating(false);
-        sse.close();
+        if (finished) return;
+        if (sse.readyState === EventSource.CLOSED) {
+          setErrorMessage("Lost connection to the grid stream before generation finished");
+          setGenerationStatus("Stream disconnected");
+          markUnfinishedSlotsIdle();
+          finish();
+        } else {
+          setGenerationStatus("Stream interrupted, reconnecting...");
+        }
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorMessage(msg);
+      setErrorMessage(describeError(err));
       setIsGenerating(false);
       setGenerationStatus("Error during generation");
+      markUnfinishedSlotsIdle();
     }
   };
+
+  const tileAspectCss =
+    ASPECT_RATIOS.find((a) => a.id === gridAspectRatio)?.css ?? "16 / 9";
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -271,7 +422,7 @@ export default function StudioHomePage() {
           </div>
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/60">
             <Film className="w-3.5 h-3.5 text-indigo-400" />
-            <span>7 Director Presets</span>
+            <span>7 Director Presets{customPresets.length > 0 ? ` + ${customPresets.length} Custom` : ""}</span>
           </div>
         </div>
       </header>
@@ -306,11 +457,26 @@ export default function StudioHomePage() {
                 onChange={(e) => setWorkflowPreset(e.target.value)}
                 className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
-                {WORKFLOW_PRESETS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
+                <optgroup label="Built-in presets">
+                  {WORKFLOW_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </optgroup>
+                {customPresets.length > 0 && (
+                  <optgroup label="Custom presets">
+                    {customPresets.map((p) => (
+                      <option
+                        key={p.id}
+                        value={`${CUSTOM_PRESET_PREFIX}${p.id}`}
+                        title={p.description}
+                      >
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </div>
 
@@ -367,7 +533,9 @@ export default function StudioHomePage() {
                   min={1}
                   max={9}
                   value={anchorSlot}
-                  onChange={(e) => setAnchorSlot(Number(e.target.value))}
+                  onChange={(e) =>
+                    setAnchorSlot(Math.min(9, Math.max(1, Math.round(Number(e.target.value)) || 5)))
+                  }
                   className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -375,7 +543,7 @@ export default function StudioHomePage() {
 
             {/* Error Message Alert */}
             {errorMessage && (
-              <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs flex items-center gap-2">
+              <div role="alert" className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs flex items-center gap-2 break-words">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{errorMessage}</span>
               </div>
@@ -403,7 +571,9 @@ export default function StudioHomePage() {
             {/* Status Indicator */}
             {generationStatus && (
               <p className="text-xs text-center text-slate-400 flex items-center justify-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-ping"></span>
+                {isGenerating && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-ping"></span>
+                )}
                 {generationStatus}
               </p>
             )}
@@ -428,7 +598,12 @@ export default function StudioHomePage() {
               {slots.map((slot) => (
                 <div
                   key={slot.frameIndex}
-                  className="relative aspect-video rounded-md overflow-hidden bg-slate-900 border border-slate-800 group hover:border-indigo-500/50 transition flex flex-col justify-between p-2 shadow-sm"
+                  style={{ aspectRatio: tileAspectCss }}
+                  className={`relative rounded-md overflow-hidden bg-slate-900 border group transition flex flex-col justify-between p-2 shadow-sm ${
+                    slot.status === "failed"
+                      ? "border-rose-500/60"
+                      : "border-slate-800 hover:border-indigo-500/50"
+                  }`}
                 >
                   {/* Slot Image Render */}
                   {slot.imageUrl ? (
@@ -437,6 +612,17 @@ export default function StudioHomePage() {
                       alt={`Tile ${slot.frameIndex}`}
                       className="absolute inset-0 w-full h-full object-cover"
                     />
+                  ) : slot.status === "failed" ? (
+                    <div
+                      role="alert"
+                      className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-rose-950/60 text-rose-300 text-xs px-3 text-center"
+                    >
+                      <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
+                      <span className="font-semibold">Slot {slot.frameIndex} failed</span>
+                      <span className="text-[10px] text-rose-200/80 line-clamp-3" title={slot.errorMessage}>
+                        {slot.errorMessage}
+                      </span>
+                    </div>
                   ) : slot.status === "generating" ? (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 text-slate-400 text-xs">
                       <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />

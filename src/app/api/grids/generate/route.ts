@@ -1,13 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   GenerateGridRequestSchema,
+  GridRequestError,
   generateStructuredGridPlan,
+  resolveAssetLockerTokens,
+  resolveCustomPresetSlots,
   startGridTileGeneration,
+  markGridFailed,
   gridStreamManager,
   getDimensionsForAspectRatio,
+  GridPlanResult,
 } from "@/lib/grids";
+import { CustomPresetSlot, AssetLockerToken } from "@/lib/ai/prompts";
 import { getProjectById } from "@/lib/db/repositories/project-repository";
-import { createGrid } from "@/lib/db/repositories/grid-repository";
+import { attachFramesToGrid, createGrid } from "@/lib/db/repositories/grid-repository";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function upstreamStatus(message: string): number {
+  const lower = message.toLowerCase();
+  return lower.includes("upstream") || lower.includes("rate limit") || lower.includes("api key")
+    ? 502
+    : 500;
+}
 
 export async function POST(req: NextRequest | Request) {
   try {
@@ -15,10 +31,7 @@ export async function POST(req: NextRequest | Request) {
     try {
       body = await req.json();
     } catch {
-      return NextResponse.json(
-        { error: "Invalid JSON request body" },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
 
     const validation = GenerateGridRequestSchema.safeParse(body);
@@ -34,7 +47,6 @@ export async function POST(req: NextRequest | Request) {
 
     const data = validation.data;
 
-    // Verify project exists
     const project = await getProjectById(data.projectId);
     if (!project) {
       return NextResponse.json(
@@ -43,57 +55,97 @@ export async function POST(req: NextRequest | Request) {
       );
     }
 
-    // 1. Generate structured director plan using Engine 1
-    const planResult = await generateStructuredGridPlan(data);
-    const plan = planResult.plan;
-    const dimensions = getDimensionsForAspectRatio(data.aspectRatio);
+    // Resolve referenced records before anything is created, so bad references leave no grid behind
+    let customSlots: CustomPresetSlot[] | undefined;
+    let assetTokens: AssetLockerToken[] = [];
+    try {
+      if (data.customPresetId) {
+        customSlots = await resolveCustomPresetSlots(data.customPresetId);
+      }
+      if (data.assetLockerTokenIds && data.assetLockerTokenIds.length > 0) {
+        assetTokens = await resolveAssetLockerTokens(data.assetLockerTokenIds);
+      }
+    } catch (error: unknown) {
+      if (error instanceof GridRequestError) {
+        return NextResponse.json({ error: error.message }, { status: error.status });
+      }
+      throw error;
+    }
 
-    // 2. Persist GridGeneration and initial 9 GridFrames in DB with status "generating"
+    // A supplied custom preset always drives the "custom" workflow
+    const workflowPreset = customSlots ? "custom" : data.workflowPreset;
+
+    // 1. Create the GridGeneration record immediately with status "generating"
     const grid = await createGrid({
       projectId: data.projectId,
       userPrompt: data.userPrompt || "Visual Grid Generation",
-      referenceImageUrl: data.referenceImageUrl,
-      anchorSlot: data.anchorSlot ?? 5,
-      workflowPreset: data.workflowPreset ?? "cinematic_default",
+      referenceImageUrl: data.referenceImageUrl || null,
+      anchorSlot: data.anchorSlot,
+      workflowPreset,
       customPresetId: data.customPresetId,
       colorLut: data.colorLut ?? "Natural",
-      customLutUrl: data.customLutUrl,
-      aspectRatio: data.aspectRatio ?? "16:9",
+      customLutUrl: data.customLutUrl || null,
+      aspectRatio: data.aspectRatio,
       assetTokenIds: data.assetLockerTokenIds ?? [],
-      globalStyleJson: JSON.stringify(plan.global_style_anchor),
+      globalStyleJson: "{}",
       status: "generating",
-      frames: plan.frames.map((frame) => ({
-        frameIndex: frame.frame_index,
-        gridCoordinate: frame.grid_coordinate,
-        isAnchorReference: frame.is_anchor_reference,
-        shotType: frame.shot_type,
-        lensAndCamera: frame.lens_and_camera,
-        focalLengthMm: frame.focal_length_mm,
-        aperture: frame.aperture,
-        cameraAzimuthDeg: frame.camera_azimuth_deg,
-        cameraElevationDeg: frame.camera_elevation_deg,
-        safeZoneNotes: frame.safe_zone_notes,
-        animaticMotionCue: frame.animatic_motion_cue,
-        videoHandoffTags: frame.video_handoff_tags,
-        directorNote: frame.director_note,
-        generationPrompt: frame.generation_prompt,
-        imageUrl: "",
-        width: dimensions.width,
-        height: dimensions.height,
-      })),
     });
+    gridStreamManager.markActive(grid.id);
 
-    // 3. Emit plan_ready event for subscribers
+    // 2. Run Engine 1 (Grid Visual Director) and store the 9 structured frame plans
+    let planResult: GridPlanResult;
+    try {
+      planResult = await generateStructuredGridPlan(
+        { ...data, workflowPreset },
+        { customSlots, assetTokens }
+      );
+
+      const dimensions = getDimensionsForAspectRatio(data.aspectRatio);
+      await attachFramesToGrid(grid.id, {
+        globalStyleJson: JSON.stringify(planResult.plan.global_style_anchor),
+        anchorSlot: data.anchorSlot,
+        frames: planResult.plan.frames.map((frame) => ({
+          frameIndex: frame.frame_index,
+          gridCoordinate: frame.grid_coordinate,
+          isAnchorReference: frame.is_anchor_reference,
+          shotType: frame.shot_type,
+          lensAndCamera: frame.lens_and_camera,
+          focalLengthMm: frame.focal_length_mm,
+          aperture: frame.aperture,
+          cameraAzimuthDeg: frame.camera_azimuth_deg,
+          cameraElevationDeg: frame.camera_elevation_deg,
+          safeZoneNotes: frame.safe_zone_notes,
+          animaticMotionCue: frame.animatic_motion_cue,
+          videoHandoffTags: frame.video_handoff_tags,
+          directorNote: frame.director_note,
+          generationPrompt: frame.generation_prompt,
+          imageUrl: "",
+          width: dimensions.width,
+          height: dimensions.height,
+        })),
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      await markGridFailed(grid.id, `Grid Director planning failed: ${message}`);
+      return NextResponse.json(
+        { error: `Grid Director planning failed: ${message}`, gridId: grid.id, status: "failed" },
+        { status: upstreamStatus(message) }
+      );
+    }
+
+    const plan = planResult.plan;
+
+    // 3. Announce the plan to stream subscribers
     gridStreamManager.publish(grid.id, {
       type: "plan_ready",
       gridId: grid.id,
-      workflowPreset: data.workflowPreset ?? "cinematic_default",
-      totalFrames: 9,
+      workflowPreset,
+      totalFrames: plan.frames.length,
     });
 
-    // 4. Trigger concurrent tile generation in the background
-    startGridTileGeneration(grid.id).catch((err) => {
-      console.error(`Background tile generation error for grid ${grid.id}:`, err);
+    // 4. Run the 9 tile generations in the background; outcomes are reported over SSE and in the DB
+    startGridTileGeneration(grid.id).catch((err: unknown) => {
+      console.error(`Background tile generation crashed for grid ${grid.id}:`, err);
     });
 
     return NextResponse.json(
@@ -102,6 +154,7 @@ export async function POST(req: NextRequest | Request) {
         gridId: grid.id,
         streamUrl: `/api/grids/${grid.id}/stream`,
         status: "generating",
+        workflowPreset,
         plan,
         meta: {
           provider: planResult.provider,
@@ -114,14 +167,6 @@ export async function POST(req: NextRequest | Request) {
     );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    const isUpstream =
-      message.toLowerCase().includes("upstream") ||
-      message.toLowerCase().includes("rate limit") ||
-      message.toLowerCase().includes("api key");
-
-    return NextResponse.json(
-      { error: message },
-      { status: isUpstream ? 502 : 500 }
-    );
+    return NextResponse.json({ error: message }, { status: upstreamStatus(message) });
   }
 }

@@ -1,12 +1,22 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import sharp from "sharp";
 import { POST as generateGridPost } from "@/app/api/grids/generate/route";
 import { GET as streamGridGet } from "@/app/api/grids/[gridId]/stream/route";
 import { GET as getGridRoute } from "@/app/api/grids/[gridId]/route";
+import { GET as listPresetsRoute, POST as createPresetRoute } from "@/app/api/presets/route";
+import {
+  GET as getPresetRoute,
+  PATCH as patchPresetRoute,
+  DELETE as deletePresetRoute,
+} from "@/app/api/presets/[presetId]/route";
 import {
   prisma,
   createProject,
   createCustomPreset,
   createAssetLockerItem,
+  createGrid,
   getGridById,
 } from "@/lib/db";
 import {
@@ -14,8 +24,146 @@ import {
   startGridTileGeneration,
   generateStructuredGridPlan,
   GridStreamEvent,
+  isTerminalGridEvent,
+  getDimensionsForAspectRatio,
+  loadAssetBytes,
+  describeUnsafeAssetUrl,
+  isPrivateAddress,
 } from "@/lib/grids";
 import { aiRegistry } from "@/lib/ai/providers/registry";
+import * as llmClient from "@/lib/ai/llm-client";
+import { getMediaStore } from "@/lib/storage/media-store";
+import type { GenerateImageOptions } from "@/lib/ai/providers/types";
+
+const MEDIA_ROOT = path.join(process.cwd(), "public", "media");
+const createdGridIds = new Set<string>();
+const testProjectIds: string[] = [];
+
+/** Waits for a grid's terminal event and returns its full ordered event history. */
+async function waitForTerminal(gridId: string, timeoutMs = 12000): Promise<GridStreamEvent[]> {
+  createdGridIds.add(gridId);
+  if (!gridStreamManager.getHistory(gridId).some(isTerminalGridEvent)) {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        unsubscribe();
+        reject(new Error(`Timeout waiting for grid ${gridId} to finish`));
+      }, timeoutMs);
+      const unsubscribe = gridStreamManager.subscribe(gridId, (event) => {
+        if (isTerminalGridEvent(event)) {
+          clearTimeout(timeout);
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
+  }
+  return gridStreamManager.getHistory(gridId);
+}
+
+function postGenerate(body: Record<string, unknown>) {
+  return generateGridPost(
+    new Request("http://localhost:3000/api/grids/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  );
+}
+
+function jsonRequest(url: string, method: string, body?: unknown) {
+  return new Request(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+interface SseMessage {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+/** Reads an SSE response to its end and parses every named event. */
+async function readSse(res: Response): Promise<SseMessage[]> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let raw = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    raw += decoder.decode(value, { stream: true });
+  }
+  return raw
+    .split("\n\n")
+    .map((block) => {
+      const event = block.match(/^event: (.+)$/m)?.[1];
+      const data = block.match(/^data: (.+)$/m)?.[1];
+      return event && data ? { event, data: JSON.parse(data) as Record<string, unknown> } : null;
+    })
+    .filter((message): message is SseMessage => message !== null);
+}
+
+function nineSlots() {
+  return Array.from({ length: 9 }, (_, i) => ({
+    frame_index: i + 1,
+    shot_type: `Custom Shot ${i + 1}`,
+    lens_and_camera: "35mm prime on gimbal",
+    focal_length_mm: 35,
+    aperture: "f/2.8",
+  }));
+}
+
+async function redPngDataUrl(width = 640, height = 480): Promise<string> {
+  const png = await sharp({
+    create: { width, height, channels: 3, background: { r: 200, g: 30, b: 30 } },
+  })
+    .png()
+    .toBuffer();
+  return `data:image/png;base64,${png.toString("base64")}`;
+}
+
+/** Creates a planned grid (record + 9 frame plans, status "generating") without starting generation. */
+async function createPlannedGrid(
+  projectId: string,
+  overrides: { referenceImageUrl?: string; anchorSlot?: number; aspectRatio?: string; colorLut?: string } = {}
+) {
+  const aspectRatio = overrides.aspectRatio ?? "16:9";
+  const anchorSlot = overrides.anchorSlot ?? 5;
+  const { plan } = await generateStructuredGridPlan({
+    projectId,
+    userPrompt: "Lighthouse keeper watching a storm roll in",
+    referenceImageUrl: overrides.referenceImageUrl,
+    anchorSlot,
+  });
+  const dims = getDimensionsForAspectRatio(aspectRatio);
+  const grid = await createGrid({
+    projectId,
+    userPrompt: "Lighthouse keeper watching a storm roll in",
+    referenceImageUrl: overrides.referenceImageUrl,
+    anchorSlot,
+    aspectRatio,
+    colorLut: overrides.colorLut ?? "Natural",
+    globalStyleJson: JSON.stringify(plan.global_style_anchor),
+    status: "generating",
+    frames: plan.frames.map((frame) => ({
+      frameIndex: frame.frame_index,
+      gridCoordinate: frame.grid_coordinate,
+      isAnchorReference: frame.is_anchor_reference,
+      shotType: frame.shot_type,
+      lensAndCamera: frame.lens_and_camera,
+      safeZoneNotes: frame.safe_zone_notes,
+      animaticMotionCue: frame.animatic_motion_cue,
+      videoHandoffTags: frame.video_handoff_tags,
+      directorNote: frame.director_note,
+      generationPrompt: frame.generation_prompt,
+      imageUrl: "",
+      width: dims.width,
+      height: dims.height,
+    })),
+  });
+  createdGridIds.add(grid.id);
+  return grid;
+}
 
 describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
   let testProjectId: string;
@@ -34,6 +182,25 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       studioBrand: "GRIDFORGE TEST",
     });
     testProjectId = proj.id;
+    testProjectIds.push(proj.id);
+  });
+
+  afterAll(async () => {
+    // Let background generations started by POSTs settle, then remove the media they wrote
+    const grids = await prisma.gridGeneration.findMany({
+      where: { projectId: { in: testProjectIds } },
+      select: { id: true, status: true },
+    });
+    for (const grid of grids) {
+      if (grid.status === "generating" && !gridStreamManager.isActive(grid.id)) continue;
+      createdGridIds.add(grid.id);
+    }
+    await Promise.all(
+      [...createdGridIds].map((gridId) => waitForTerminal(gridId, 8000).catch(() => undefined))
+    );
+    for (const gridId of [...createdGridIds, ...grids.map((grid) => grid.id)]) {
+      await fs.promises.rm(path.join(MEDIA_ROOT, "grids", gridId), { recursive: true, force: true });
+    }
   });
 
   afterEach(async () => {
@@ -145,25 +312,138 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       }
     });
 
-    it("resolves CustomWorkflowPreset slots from database", async () => {
-      const customSlots = [
-        { slot: 1, role: "Establishing Aerial", lens: "18mm", lighting: "Overcast", motion_cue: "Dolly in" },
-        { slot: 2, role: "Character Reveal", lens: "50mm", lighting: "Key light", motion_cue: "Static" },
-      ];
-
+    it("resolves CustomWorkflowPreset slots from database and forces the custom workflow", async () => {
       const preset = await createCustomPreset({
         name: "Aerial to Close-up",
         description: "Specialized drone and macro workflow",
-        slotsJson: JSON.stringify(customSlots),
+        slotsJson: JSON.stringify(nineSlots()),
       });
 
+      const completionSpy = vi.spyOn(llmClient, "generateStructuredCompletion");
       const result = await generateStructuredGridPlan({
         projectId: testProjectId,
         userPrompt: "Commercial shot list",
+        workflowPreset: "cinematic_default",
         customPresetId: preset.id,
       });
 
       expect(result.plan.frames).toHaveLength(9);
+      const directorPrompt = completionSpy.mock.calls[0][0].userPrompt;
+      expect(directorPrompt).toContain("custom");
+      expect(directorPrompt).toContain("Custom Shot 7");
+      expect(directorPrompt).not.toContain("cinematic_default");
+    });
+
+    it("rejects workflowPreset 'custom' without customPresetId with 400", async () => {
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+        workflowPreset: "custom",
+      });
+      expect(res.status).toBe(400);
+      const json = await res.json();
+      expect(json.details.customPresetId[0]).toContain("requires customPresetId");
+    });
+
+    it("returns 404 for an unknown customPresetId and creates no grid", async () => {
+      const before = await prisma.gridGeneration.count({ where: { projectId: testProjectId } });
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+        workflowPreset: "custom",
+        customPresetId: "does-not-exist",
+      });
+      expect(res.status).toBe(404);
+      expect((await res.json()).error).toContain("does-not-exist");
+      expect(await prisma.gridGeneration.count({ where: { projectId: testProjectId } })).toBe(before);
+    });
+
+    it("returns 422 when the stored preset does not hold 9 valid slots", async () => {
+      const preset = await createCustomPreset({
+        name: "Broken legacy preset",
+        description: "Only two slots",
+        slotsJson: JSON.stringify(nineSlots().slice(0, 2)),
+      });
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+        customPresetId: preset.id,
+      });
+      expect(res.status).toBe(422);
+      expect((await res.json()).error).toContain("exactly 9 slots");
+    });
+
+    it("stores workflowPreset 'custom' on the grid when a customPresetId is supplied", async () => {
+      const preset = await createCustomPreset({
+        name: "Nine beats",
+        description: "",
+        slotsJson: nineSlots(),
+      });
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+        customPresetId: preset.id,
+      });
+      expect(res.status).toBe(201);
+      const json = await res.json();
+      expect(json.workflowPreset).toBe("custom");
+      const dbGrid = await getGridById(json.gridId);
+      expect(dbGrid?.workflowPreset).toBe("custom");
+      expect(dbGrid?.customPresetId).toBe(preset.id);
+      await waitForTerminal(json.gridId);
+    });
+
+    it("returns 404 for an unknown asset locker token", async () => {
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+        assetLockerTokenIds: ["missing-asset"],
+      });
+      expect(res.status).toBe(404);
+      expect((await res.json()).error).toContain("missing-asset");
+    });
+
+    it("rejects reference image URLs that point at non-public targets", async () => {
+      for (const referenceImageUrl of [
+        "http://example.com/ref.png",
+        "https://127.0.0.1/ref.png",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://localhost/ref.png",
+        "https://[::1]/ref.png",
+        "file:///etc/passwd",
+        "/etc/passwd",
+      ]) {
+        const res = await postGenerate({ projectId: testProjectId, referenceImageUrl });
+        expect(res.status, referenceImageUrl).toBe(400);
+        const json = await res.json();
+        expect(json.details.referenceImageUrl[0]).toContain("referenceImageUrl");
+      }
+    });
+
+    it("keeps a failed grid record when the Grid Director call fails", async () => {
+      vi.spyOn(llmClient, "generateStructuredCompletion").mockRejectedValueOnce(
+        new Error("Upstream LLM provider unavailable")
+      );
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "A quiet harbor at dawn",
+      });
+      expect(res.status).toBe(502);
+      const json = await res.json();
+      expect(json.error).toContain("Upstream LLM provider unavailable");
+      expect(json.gridId).toBeDefined();
+
+      const dbGrid = await getGridById(json.gridId);
+      expect(dbGrid?.status).toBe("failed");
+      expect(dbGrid?.frames).toHaveLength(0);
+
+      const streamRes = await streamGridGet(
+        new Request(`http://localhost:3000/api/grids/${json.gridId}/stream`),
+        { params: Promise.resolve({ gridId: json.gridId }) }
+      );
+      const messages = await readSse(streamRes);
+      expect(messages.map((m) => m.event)).toEqual(["grid_failed"]);
+      expect(String(messages[0].data.message)).toContain("Grid Director planning failed");
     });
 
     it("resolves AssetLockerItem tokens and injects into plan", async () => {
@@ -189,7 +469,7 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId: testProjectId,
-          referenceImageUrl: "https://example.com/reference-hero.png",
+          referenceImageUrl: await redPngDataUrl(),
           anchorSlot: 3,
         }),
       });
@@ -203,6 +483,16 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
 
       const otherFrame = json.plan.frames.find((f: { frame_index: number }) => f.frame_index === 1);
       expect(otherFrame?.is_anchor_reference).toBe(false);
+
+      // The anchor slot holds the reference image itself, cover-fitted to the tile size
+      const events = await waitForTerminal(json.gridId);
+      expect(events.at(-1)?.type).toBe("grid_completed");
+      const anchorTile = await getMediaStore().get(`grids/${json.gridId}/frame_3.webp`);
+      const { data: pixels, info } = await sharp(anchorTile).raw().toBuffer({ resolveWithObject: true });
+      expect([info.width, info.height]).toEqual([1280, 720]);
+      const center = (Math.floor(info.height / 2) * info.width + Math.floor(info.width / 2)) * info.channels;
+      expect(pixels[center]).toBeGreaterThan(170);
+      expect(pixels[center + 1]).toBeLessThan(70);
     });
   });
 
@@ -224,27 +514,8 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       const json = await res.json();
       const gridId = json.gridId;
 
-      // 2. Track events from gridStreamManager and wait for completion
-      const events: GridStreamEvent[] = [];
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          unsubscribe();
-          reject(new Error("Timeout waiting for grid generation"));
-        }, 12000);
-
-        const unsubscribe = gridStreamManager.subscribe(gridId, (event) => {
-          events.push(event);
-          if (event.type === "grid_completed") {
-            clearTimeout(timeout);
-            unsubscribe();
-            resolve();
-          } else if (event.type === "error") {
-            clearTimeout(timeout);
-            unsubscribe();
-            reject(new Error(event.message));
-          }
-        });
-      });
+      // 2. Wait for the terminal event and inspect the full event history
+      const events = await waitForTerminal(gridId);
 
       // 3. Verify emitted events
       const startedEvents = events.filter((e) => e.type === "tile_started");
@@ -290,25 +561,7 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       const json = await res.json();
       const gridId = json.gridId;
 
-      // Wait for background generation to complete
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          unsubscribe();
-          reject(new Error("Timeout waiting for grid completion"));
-        }, 12000);
-
-        const unsubscribe = gridStreamManager.subscribe(gridId, (event) => {
-          if (event.type === "grid_completed") {
-            clearTimeout(timeout);
-            unsubscribe();
-            resolve();
-          } else if (event.type === "error") {
-            clearTimeout(timeout);
-            unsubscribe();
-            reject(new Error(event.message));
-          }
-        });
-      });
+      await waitForTerminal(gridId);
 
       // Connect to stream endpoint
       const streamReq = new Request(`http://localhost:3000/api/grids/${gridId}/stream`);
@@ -319,29 +572,31 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       expect(streamRes.status).toBe(200);
       expect(streamRes.headers.get("Content-Type")).toContain("text/event-stream");
 
-      // Read stream content
-      const reader = streamRes.body?.getReader();
-      expect(reader).toBeDefined();
+      const messages = await readSse(streamRes);
+      const names = messages.map((m) => m.event);
+      expect(names.filter((n) => n === "tile_completed")).toHaveLength(9);
+      expect(names.filter((n) => n === "composite_ready")).toHaveLength(1);
+      expect(names.at(-1)).toBe("grid_completed");
 
-      const decoder = new TextDecoder();
-      let streamOutput = "";
-      let done = false;
-
-      while (!done) {
-        const chunk = await reader?.read();
-        if (chunk) {
-          done = chunk.done;
-          if (chunk.value) {
-            streamOutput += decoder.decode(chunk.value);
-          }
-        } else {
-          break;
-        }
-      }
-
-      expect(streamOutput).toContain("event: tile_completed");
-      expect(streamOutput).toContain("event: composite_ready");
-      expect(streamOutput).toContain("event: grid_completed");
+      // After the in-memory history is gone the same state is replayed from the database,
+      // with the composite's real pixel dimensions
+      const liveComposite = messages.find((m) => m.event === "composite_ready")!.data;
+      gridStreamManager.resetAll();
+      const replayRes = await streamGridGet(
+        new Request(`http://localhost:3000/api/grids/${gridId}/stream`),
+        { params: Promise.resolve({ gridId }) }
+      );
+      const replayed = await readSse(replayRes);
+      expect(replayed.filter((m) => m.event === "tile_completed")).toHaveLength(9);
+      expect(replayed.at(-1)?.event).toBe("grid_completed");
+      const replayedComposite = replayed.find((m) => m.event === "composite_ready")!.data;
+      expect(replayedComposite.width).toBe(liveComposite.width);
+      expect(replayedComposite.height).toBe(liveComposite.height);
+      const compositeMeta = await sharp(
+        await getMediaStore().get(`grids/${gridId}/composite.webp`)
+      ).metadata();
+      expect(replayedComposite.width).toBe(compositeMeta.width);
+      expect(replayedComposite.height).toBe(compositeMeta.height);
     });
 
     it("GET /api/grids/[gridId] returns full grid data with frames", async () => {
@@ -368,6 +623,303 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
       expect(getJson.success).toBe(true);
       expect(getJson.data.id).toBe(gridId);
       expect(getJson.data.frames).toHaveLength(9);
+    });
+  });
+  describe("Tile failure handling, storage format and stream replay", () => {
+    it("stores every tile as real WebP at the aspect ratio's tile dimensions", async () => {
+      const grid = await createPlannedGrid(testProjectId, { aspectRatio: "9:16", colorLut: "bleach_bypass" });
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(outcome.status).toBe("completed");
+
+      for (let frameIndex = 1; frameIndex <= 9; frameIndex++) {
+        const bytes = await getMediaStore().get(`grids/${grid.id}/frame_${frameIndex}.webp`);
+        const meta = await sharp(bytes).metadata();
+        expect(meta.format).toBe("webp");
+        expect([meta.width, meta.height]).toEqual([720, 1280]);
+      }
+      const dbGrid = await getGridById(grid.id);
+      expect(dbGrid?.frames.every((f) => f.width === 720 && f.height === 1280)).toBe(true);
+      const composite = await sharp(await getMediaStore().get(`grids/${grid.id}/composite.webp`)).metadata();
+      expect(composite.format).toBe("webp");
+    });
+
+    it("reports tile_failed + grid_failed when the provider fails for one tile and never reports completed", async () => {
+      const grid = await createPlannedGrid(testProjectId);
+      const failingPrompt = grid.frames.find((f) => f.frameIndex === 4)!.generationPrompt;
+      const mockAdapter = aiRegistry.getAdapter("mock");
+      const realGenerate = mockAdapter.generateImage.bind(mockAdapter);
+      vi.spyOn(mockAdapter, "generateImage").mockImplementation(async (opts: GenerateImageOptions) => {
+        if (opts.prompt === failingPrompt) {
+          throw new Error("Provider exploded on slot 4");
+        }
+        return realGenerate(opts);
+      });
+
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(outcome.status).toBe("failed");
+      expect(outcome.failedFrameIndexes).toEqual([4]);
+
+      const events = gridStreamManager.getHistory(grid.id);
+      expect(events.filter((e) => e.type === "tile_completed")).toHaveLength(8);
+      const tileFailed = events.filter((e) => e.type === "tile_failed");
+      expect(tileFailed).toHaveLength(1);
+      expect(tileFailed[0]).toMatchObject({ frameIndex: 4, message: "Provider exploded on slot 4" });
+      expect(events.filter((e) => e.type === "grid_completed")).toHaveLength(0);
+      expect(events.filter((e) => e.type === "composite_ready")).toHaveLength(0);
+      expect(events.filter(isTerminalGridEvent)).toHaveLength(1);
+      const terminal = events.at(-1)!;
+      expect(terminal).toMatchObject({ type: "grid_failed", failedFrameIndexes: [4] });
+
+      const dbGrid = await getGridById(grid.id);
+      expect(dbGrid?.status).toBe("failed");
+      expect(dbGrid?.compositeGridUrl).toBeNull();
+      expect(dbGrid?.frames.filter((f) => f.imageUrl.length > 0)).toHaveLength(8);
+      expect(dbGrid?.frames.find((f) => f.frameIndex === 4)?.imageUrl).toBe("");
+
+      // A client connecting afterwards sees the failure, not a completion
+      gridStreamManager.resetAll();
+      const messages = await readSse(
+        await streamGridGet(new Request(`http://localhost:3000/api/grids/${grid.id}/stream`), {
+          params: Promise.resolve({ gridId: grid.id }),
+        })
+      );
+      expect(messages.filter((m) => m.event === "tile_completed")).toHaveLength(8);
+      expect(messages.at(-1)).toMatchObject({ event: "grid_failed", data: { failedFrameIndexes: [4] } });
+    });
+
+    it("fails the anchor tile with a real error when the reference image is unreachable (no stand-in tile)", async () => {
+      const grid = await createPlannedGrid(testProjectId, {
+        referenceImageUrl: "https://images.example.com/missing-reference.png",
+        anchorSlot: 2,
+      });
+      const fetchFn = vi.fn(async () => new Response("gone", { status: 404 })) as unknown as typeof fetch;
+
+      const outcome = await startGridTileGeneration(grid.id, {
+        fetchFn,
+        resolveHost: async () => ["93.184.216.34"],
+      });
+
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(outcome.status).toBe("failed");
+      expect(outcome.failedFrameIndexes).toEqual([2]);
+      expect(outcome.message).toContain("HTTP 404");
+
+      expect(await getMediaStore().exists(`grids/${grid.id}/frame_2.webp`)).toBe(false);
+      expect(await getMediaStore().exists(`grids/${grid.id}/composite.webp`)).toBe(false);
+      const dbGrid = await getGridById(grid.id);
+      expect(dbGrid?.status).toBe("failed");
+      expect(dbGrid?.frames.find((f) => f.frameIndex === 2)?.imageUrl).toBe("");
+    });
+
+    it("refuses a reference image whose host resolves to a private address without fetching it", async () => {
+      const grid = await createPlannedGrid(testProjectId, {
+        referenceImageUrl: "https://rebind.example.com/ref.png",
+      });
+      const fetchFn = vi.fn() as unknown as typeof fetch;
+      const outcome = await startGridTileGeneration(grid.id, {
+        fetchFn,
+        resolveHost: async () => ["10.0.0.7"],
+      });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(outcome.status).toBe("failed");
+      expect(outcome.message).toContain("non-public address 10.0.0.7");
+    });
+
+    it("delivers all 9 tile_completed events exactly once to a client that connects mid-generation", async () => {
+      const mockAdapter = aiRegistry.getAdapter("mock");
+      const realGenerate = mockAdapter.generateImage.bind(mockAdapter);
+      let call = 0;
+      vi.spyOn(mockAdapter, "generateImage").mockImplementation(async (opts: GenerateImageOptions) => {
+        const delay = 40 * ++call;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return realGenerate(opts);
+      });
+
+      const res = await postGenerate({
+        projectId: testProjectId,
+        userPrompt: "Balloon festival over a desert at sunrise",
+      });
+      expect(res.status).toBe(201);
+      const { gridId } = await res.json();
+      createdGridIds.add(gridId);
+
+      // First client connects immediately; second one after some tiles already finished
+      const earlyStream = streamGridGet(new Request(`http://localhost:3000/api/grids/${gridId}/stream`), {
+        params: Promise.resolve({ gridId }),
+      }).then(readSse);
+
+      await vi.waitFor(
+        () => {
+          const done = gridStreamManager.getHistory(gridId).filter((e) => e.type === "tile_completed").length;
+          expect(done).toBeGreaterThanOrEqual(3);
+          expect(done).toBeLessThan(9);
+        },
+        { timeout: 8000, interval: 5 }
+      );
+
+      const lateMessages = await readSse(
+        await streamGridGet(new Request(`http://localhost:3000/api/grids/${gridId}/stream`), {
+          params: Promise.resolve({ gridId }),
+        })
+      );
+      const earlyMessages = await earlyStream;
+
+      for (const messages of [earlyMessages, lateMessages]) {
+        const completed = messages.filter((m) => m.event === "tile_completed").map((m) => m.data.frameIndex);
+        expect(completed).toHaveLength(9);
+        expect([...completed].sort()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect(messages.filter((m) => m.event === "composite_ready")).toHaveLength(1);
+        expect(messages.filter((m) => m.event === "grid_completed")).toHaveLength(1);
+        expect(messages.at(-1)?.event).toBe("grid_completed");
+      }
+    }, 15000);
+
+    it("fails an orphaned 'generating' grid instead of streaming forever", async () => {
+      const grid = await createPlannedGrid(testProjectId);
+      const messages = await readSse(
+        await streamGridGet(new Request(`http://localhost:3000/api/grids/${grid.id}/stream`), {
+          params: Promise.resolve({ gridId: grid.id }),
+        })
+      );
+      expect(messages).toHaveLength(1);
+      expect(messages[0].event).toBe("grid_failed");
+      expect(String(messages[0].data.message)).toContain("interrupted");
+      expect((await getGridById(grid.id))?.status).toBe("failed");
+    });
+
+    it("stops delivering and unsubscribes when the client aborts", async () => {
+      const grid = await createPlannedGrid(testProjectId);
+      gridStreamManager.markActive(grid.id);
+      const abort = new AbortController();
+      const res = await streamGridGet(
+        new Request(`http://localhost:3000/api/grids/${grid.id}/stream`, { signal: abort.signal }),
+        { params: Promise.resolve({ gridId: grid.id }) }
+      );
+      const pending = readSse(res);
+      abort.abort();
+      expect(await pending).toEqual([]);
+      // Publishing after the abort must not throw or reach the closed stream
+      gridStreamManager.publish(grid.id, {
+        type: "tile_started",
+        gridId: grid.id,
+        frameIndex: 1,
+        gridCoordinate: "row_1_col_1",
+        timestamp: Date.now(),
+      });
+    });
+  });
+
+  describe("Remote asset loading guard", () => {
+    it("classifies private, loopback and link-local addresses", () => {
+      for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "::ffff:7f00:1"]) {
+        expect(isPrivateAddress(address), address).toBe(true);
+      }
+      for (const address of ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"]) {
+        expect(isPrivateAddress(address), address).toBe(false);
+      }
+    });
+
+    it("accepts only data:, /media/ and public https URLs", () => {
+      expect(describeUnsafeAssetUrl("https://cdn.example.com/a.png")).toBeNull();
+      expect(describeUnsafeAssetUrl("/media/grids/x/frame_1.webp")).toBeNull();
+      expect(describeUnsafeAssetUrl("data:image/png;base64,AAAA")).toBeNull();
+      expect(describeUnsafeAssetUrl("/media/../../etc/passwd")).not.toBeNull();
+      expect(describeUnsafeAssetUrl("https://user:pw@cdn.example.com/a.png")).not.toBeNull();
+      expect(describeUnsafeAssetUrl("https://db.internal/a.png")).not.toBeNull();
+      expect(describeUnsafeAssetUrl("ftp://cdn.example.com/a.png")).not.toBeNull();
+      expect(describeUnsafeAssetUrl("data:text/html,<script>")).not.toBeNull();
+    });
+
+    it("rejects responses larger than the size cap", async () => {
+      const big = new Uint8Array(2048);
+      const fetchFn = (async () => new Response(big, { status: 200 })) as unknown as typeof fetch;
+      await expect(
+        loadAssetBytes("https://cdn.example.com/huge.png", {
+          fetchFn,
+          resolveHost: async () => ["93.184.216.34"],
+          maxBytes: 1024,
+        })
+      ).rejects.toThrow(/too large/);
+    });
+  });
+
+  describe("Custom workflow preset CRUD (/api/presets)", () => {
+    it("creates, lists, reads, updates and deletes a preset", async () => {
+      const shuffled = [...nineSlots()].reverse();
+      const createRes = await createPresetRoute(
+        jsonRequest("http://localhost:3000/api/presets", "POST", {
+          name: "  Music Video Beats  ",
+          description: "Nine beat performance coverage",
+          slots: shuffled,
+        })
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()).data;
+      expect(created.name).toBe("Music Video Beats");
+      expect(created.slots.map((s: { frame_index: number }) => s.frame_index)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+      const listJson = await (await listPresetsRoute()).json();
+      expect(listJson.data.some((p: { id: string }) => p.id === created.id)).toBe(true);
+
+      const props = { params: Promise.resolve({ presetId: created.id }) };
+      const getRes = await getPresetRoute(new Request(`http://localhost:3000/api/presets/${created.id}`), props);
+      expect(getRes.status).toBe(200);
+      expect((await getRes.json()).data.slots).toHaveLength(9);
+
+      const patchRes = await patchPresetRoute(
+        jsonRequest(`http://localhost:3000/api/presets/${created.id}`, "PATCH", { name: "Renamed Beats" }),
+        props
+      );
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()).data;
+      expect(patched.name).toBe("Renamed Beats");
+      expect(patched.description).toBe("Nine beat performance coverage");
+      expect(patched.slots).toHaveLength(9);
+
+      const deleteRes = await deletePresetRoute(
+        new Request(`http://localhost:3000/api/presets/${created.id}`, { method: "DELETE" }),
+        props
+      );
+      expect(deleteRes.status).toBe(200);
+      const goneRes = await getPresetRoute(new Request(`http://localhost:3000/api/presets/${created.id}`), props);
+      expect(goneRes.status).toBe(404);
+      const deleteAgain = await deletePresetRoute(
+        new Request(`http://localhost:3000/api/presets/${created.id}`, { method: "DELETE" }),
+        props
+      );
+      expect(deleteAgain.status).toBe(404);
+    });
+
+    it("rejects invalid preset payloads", async () => {
+      const cases: Array<[string, unknown]> = [
+        ["8 slots", { name: "Short", description: "", slots: nineSlots().slice(0, 8) }],
+        ["duplicate frame_index", { name: "Dup", description: "", slots: nineSlots().map((s, i) => (i === 8 ? { ...s, frame_index: 1 } : s)) }],
+        ["frame_index out of range", { name: "Range", description: "", slots: nineSlots().map((s, i) => (i === 0 ? { ...s, frame_index: 10 } : s)) }],
+        ["empty shot_type", { name: "Blank", description: "", slots: nineSlots().map((s, i) => (i === 0 ? { ...s, shot_type: "  " } : s)) }],
+        ["missing name", { description: "", slots: nineSlots() }],
+        ["no slots", { name: "None" }],
+      ];
+      for (const [label, body] of cases) {
+        const res = await createPresetRoute(jsonRequest("http://localhost:3000/api/presets", "POST", body));
+        expect(res.status, label).toBe(400);
+      }
+
+      const badJson = await createPresetRoute(
+        new Request("http://localhost:3000/api/presets", { method: "POST", body: "{nope" })
+      );
+      expect(badJson.status).toBe(400);
+
+      const patchMissing = await patchPresetRoute(
+        jsonRequest("http://localhost:3000/api/presets/nope", "PATCH", { name: "x" }),
+        { params: Promise.resolve({ presetId: "nope" }) }
+      );
+      expect(patchMissing.status).toBe(404);
+
+      const emptyPatch = await patchPresetRoute(
+        jsonRequest("http://localhost:3000/api/presets/nope", "PATCH", {}),
+        { params: Promise.resolve({ presetId: "nope" }) }
+      );
+      expect(emptyPatch.status).toBe(400);
     });
   });
 });
