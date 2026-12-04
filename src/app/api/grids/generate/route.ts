@@ -12,6 +12,7 @@ import {
   GridPlanResult,
 } from "@/lib/grids";
 import { CustomPresetSlot, AssetLockerToken } from "@/lib/ai/prompts";
+import { normalizeAssetPresence } from "@/lib/assets/presence";
 import { getProjectById } from "@/lib/db/repositories/project-repository";
 import { attachFramesToGrid, createGrid } from "@/lib/db/repositories/grid-repository";
 
@@ -58,12 +59,13 @@ export async function POST(req: NextRequest | Request) {
     // Resolve referenced records before anything is created, so bad references leave no grid behind
     let customSlots: CustomPresetSlot[] | undefined;
     let assetTokens: AssetLockerToken[] = [];
+    const assetPresence = normalizeAssetPresence(data);
     try {
       if (data.customPresetId) {
         customSlots = await resolveCustomPresetSlots(data.customPresetId);
       }
-      if (data.assetLockerTokenIds && data.assetLockerTokenIds.length > 0) {
-        assetTokens = await resolveAssetLockerTokens(data.assetLockerTokenIds);
+      if (assetPresence.length > 0) {
+        assetTokens = await resolveAssetLockerTokens(assetPresence);
       }
     } catch (error: unknown) {
       if (error instanceof GridRequestError) {
@@ -86,7 +88,8 @@ export async function POST(req: NextRequest | Request) {
       colorLut: data.colorLut ?? "Natural",
       customLutUrl: data.customLutUrl || null,
       aspectRatio: data.aspectRatio,
-      assetTokenIds: data.assetLockerTokenIds ?? [],
+      assetTokenIds: assetPresence.map((rule) => rule.assetId),
+      assetPresence,
       globalStyleJson: "{}",
       status: "generating",
     });
@@ -134,6 +137,7 @@ export async function POST(req: NextRequest | Request) {
     }
 
     const plan = planResult.plan;
+    const hasReference = Boolean(data.referenceImageUrl && data.referenceImageUrl.length > 0);
 
     // 3. Announce the plan to stream subscribers
     gridStreamManager.publish(grid.id, {
@@ -156,6 +160,12 @@ export async function POST(req: NextRequest | Request) {
         status: "generating",
         workflowPreset,
         plan,
+        assetPresence,
+        ...(hasReference && assetPresence.length > 0
+          ? {
+              notice: `Frame ${data.anchorSlot} shows the reference image exactly as supplied; asset presence rules apply to the other 8 frames.`,
+            }
+          : {}),
         meta: {
           provider: planResult.provider,
           model: planResult.model,

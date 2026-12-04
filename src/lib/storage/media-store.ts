@@ -122,10 +122,26 @@ export class LocalMediaStore implements MediaStore {
     }
   }
 
+  /** Removes directories left empty by a delete, walking up to (never including) the storage root. */
+  private async removeEmptyParents(startDir: string): Promise<void> {
+    let dir = startDir;
+    while (dir !== this.rootDir && dir.startsWith(this.rootDir + path.sep)) {
+      try {
+        await fs.promises.rmdir(dir);
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOTEMPTY' || code === 'EEXIST' || code === 'ENOENT') return;
+        throw err;
+      }
+      dir = path.dirname(dir);
+    }
+  }
+
   async delete(key: string): Promise<boolean> {
     const fullPath = this.resolvePath(key);
     try {
       await fs.promises.unlink(fullPath);
+      await this.removeEmptyParents(path.dirname(fullPath));
       return true;
     } catch (err: unknown) {
       const error = err as NodeJS.ErrnoException;

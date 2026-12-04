@@ -14,6 +14,7 @@ import {
   Download,
   Maximize2,
 } from "lucide-react";
+import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
 
 interface GridSlotState {
   frameIndex: number;
@@ -137,6 +138,7 @@ export default function StudioHomePage() {
   const [colorLut, setColorLut] = useState("Natural");
   const [referenceImageUrl, setReferenceImageUrl] = useState("");
   const [anchorSlot, setAnchorSlot] = useState(5);
+  const [assetSelection, setAssetSelection] = useState<AssetSelection[]>([]);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [activeGridId, setActiveGridId] = useState<string | null>(null);
@@ -248,6 +250,7 @@ export default function StudioHomePage() {
           : undefined,
         aspectRatio,
         colorLut,
+        assetLockerTokens: assetSelection.length > 0 ? assetSelection : undefined,
       };
 
       const res = await fetch("/api/grids/generate", {
@@ -578,6 +581,13 @@ export default function StudioHomePage() {
               </p>
             )}
           </div>
+
+          <AssetLockerPanel
+            selection={assetSelection}
+            onSelectionChange={setAssetSelection}
+            disabled={isGenerating}
+            anchorSlotWithReference={referenceImageUrl.trim() ? anchorSlot : null}
+          />
         </div>
 
         {/* Right Column: Progressive 3×3 Canvas & Contact Sheet */}

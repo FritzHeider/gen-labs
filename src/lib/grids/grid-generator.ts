@@ -19,6 +19,12 @@ import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { getLutPreset, LUT_PRESET_NAMES, LutPresetName } from "@/lib/media/lut-presets";
 import { applyLutToImage, parseCubeLut, CubeLut } from "@/lib/media/cube-lut";
 import { generateContactSheet } from "@/lib/media/image-processor";
+import {
+  ALL_FRAME_INDEXES,
+  applyAssetPresenceToFrames,
+  normalizeAssetPresence,
+} from "@/lib/assets/presence";
+import { AssetPresenceRule, MAX_ASSET_TOKENS_PER_GRID, isAssetCategory } from "@/lib/assets/types";
 import { gridStreamManager } from "./grid-events";
 import { AssetLoadOptions, HostResolver, loadAssetBytes } from "./image-source";
 import { GridRequestError, resolveCustomPresetSlots } from "./presets";
@@ -36,18 +42,38 @@ export interface GridPlanResult {
 }
 
 /**
- * Resolves up to 3 persistent Asset Locker items into director tokens.
- * Throws GridRequestError 404 when an ID does not exist.
+ * Resolves up to 3 persistent Asset Locker items into director tokens, each carrying the frames
+ * it appears in. Plain IDs mean "all 9 frames".
+ * Throws GridRequestError: 400 for too many or repeated assets, 404 for an unknown ID,
+ * 422 when a stored item has a category the director does not know.
  */
-export async function resolveAssetLockerTokens(tokenIds: string[]): Promise<AssetLockerToken[]> {
-  if (tokenIds.length > 3) {
-    throw new GridRequestError(400, "At most 3 asset locker tokens can be used per grid");
+export async function resolveAssetLockerTokens(
+  tokenRefs: Array<string | AssetPresenceRule>
+): Promise<AssetLockerToken[]> {
+  const rules: AssetPresenceRule[] = tokenRefs.map((ref) =>
+    typeof ref === "string" ? { assetId: ref, frames: [...ALL_FRAME_INDEXES] } : ref
+  );
+  if (rules.length > MAX_ASSET_TOKENS_PER_GRID) {
+    throw new GridRequestError(
+      400,
+      `At most ${MAX_ASSET_TOKENS_PER_GRID} asset locker tokens can be used per grid`
+    );
   }
+  if (new Set(rules.map((rule) => rule.assetId)).size !== rules.length) {
+    throw new GridRequestError(400, "The same asset locker item cannot be used twice in one grid");
+  }
+
   const tokens: AssetLockerToken[] = [];
-  for (const id of tokenIds) {
-    const item = await getAssetLockerItemById(id);
+  for (const rule of rules) {
+    const item = await getAssetLockerItemById(rule.assetId);
     if (!item) {
-      throw new GridRequestError(404, `Asset locker item "${id}" not found`);
+      throw new GridRequestError(404, `Asset locker item "${rule.assetId}" not found`);
+    }
+    if (!isAssetCategory(item.category)) {
+      throw new GridRequestError(
+        422,
+        `Asset locker item "${rule.assetId}" has unsupported category "${item.category}"`
+      );
     }
 
     let visualDnaStr = item.lockedVisualDna;
@@ -60,19 +86,12 @@ export async function resolveAssetLockerTokens(tokenIds: string[]): Promise<Asse
       // lockedVisualDna is free text rather than JSON: pass it to the director verbatim
     }
 
-    const validCategory =
-      item.category === "character" ||
-      item.category === "mascot" ||
-      item.category === "product" ||
-      item.category === "style_dna"
-        ? item.category
-        : "character";
-
     tokens.push({
       name: item.name,
-      type: validCategory,
+      type: item.category,
       visual_dna: visualDnaStr,
       trigger_token: item.name.toLowerCase().replace(/\s+/g, "_"),
+      present_in_frames: [...rule.frames],
     });
   }
   return tokens;
@@ -102,8 +121,11 @@ export async function generateStructuredGridPlan(
 
   // 2. Resolve persistent asset locker tokens if IDs provided (up to 3)
   let assetTokens: AssetLockerToken[] | undefined = extra?.assetTokens;
-  if (!assetTokens && options.assetLockerTokenIds && options.assetLockerTokenIds.length > 0) {
-    assetTokens = await resolveAssetLockerTokens(options.assetLockerTokenIds);
+  if (!assetTokens) {
+    const presenceRules = normalizeAssetPresence(options);
+    if (presenceRules.length > 0) {
+      assetTokens = await resolveAssetLockerTokens(presenceRules);
+    }
   }
   if (assetTokens && assetTokens.length === 0) {
     assetTokens = undefined;
@@ -136,8 +158,13 @@ export async function generateStructuredGridPlan(
     model: extra?.model,
   });
 
-  // 4. Preserve anchor reference slot if reference image was provided
+  // 4. Enforce per-frame asset presence in the prompts themselves, whatever the director wrote
   const plan = completion.data;
+  if (assetTokens) {
+    plan.frames = applyAssetPresenceToFrames(plan.frames, assetTokens);
+  }
+
+  // 5. Preserve anchor reference slot if reference image was provided
   if (options.referenceImageUrl) {
     const anchorSlot = options.anchorSlot ?? 5;
     plan.frames = plan.frames.map((frame) => ({

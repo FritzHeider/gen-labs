@@ -39,6 +39,8 @@ export interface CreateGridInput {
   customLutUrl?: string | null;
   aspectRatio?: string;
   assetTokenIds?: string[] | string;
+  /** Per-frame presence rules for the asset tokens: which frames each asset appears in. */
+  assetPresence?: Array<{ assetId: string; frames: number[] }>;
   globalStyleJson: string;
   compositeGridUrl?: string | null;
   status?: string;
@@ -125,6 +127,7 @@ export async function createGrid(data: CreateGridInput) {
       customLutUrl: data.customLutUrl ?? null,
       aspectRatio: data.aspectRatio ?? "16:9",
       assetTokenIds: assetTokens,
+      assetPresenceJson: JSON.stringify(data.assetPresence ?? []),
       globalStyleJson: data.globalStyleJson,
       compositeGridUrl: data.compositeGridUrl ?? null,
       status: data.status ?? "completed",

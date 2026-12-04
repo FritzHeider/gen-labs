@@ -37,6 +37,7 @@ model GridGeneration {
   customLutUrl      String?
   aspectRatio       String               @default("16:9")
   assetTokenIds     String               @default("[]")
+  assetPresenceJson String               @default("[]") // JSON array of { assetId, frames: number[] }
   globalStyleJson   String
   compositeGridUrl  String?
   status            String               @default("completed")

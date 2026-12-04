@@ -97,7 +97,13 @@ export function describeUnsafeAssetUrl(rawUrl: string): string | null {
   }
 
   if (url.startsWith("/media/")) {
-    return url.includes("..") ? "media paths must not contain '..'" : null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(url);
+    } catch {
+      return "media path is not valid percent-encoding";
+    }
+    return decoded.includes("..") ? "media paths must not contain '..'" : null;
   }
 
   let parsed: URL;

@@ -182,9 +182,11 @@ export type GridDirectorOutput = z.infer<typeof GridDirectorOutputSchema>;
 
 export const AssetLockerTokenSchema = z.object({
   name: z.string(),
-  type: z.enum(["character", "mascot", "product", "style_dna"]),
+  type: z.enum(["character", "mascot", "product", "environment", "style_dna"]),
   visual_dna: z.string(),
   trigger_token: z.string().optional(),
+  /** Frame indexes (1..9) the token must appear in. Omitted means all 9 frames. */
+  present_in_frames: z.array(z.number().int().min(1).max(9)).min(1).max(9).optional(),
 });
 export type AssetLockerToken = z.infer<typeof AssetLockerTokenSchema>;
 
@@ -297,6 +299,15 @@ export function buildGridDirectorPrompt(rawInput: z.input<typeof GridDirectorInp
           token.trigger_token || token.name
         }"\n  Visual DNA: ${token.visual_dna}`
       );
+      if (token.present_in_frames) {
+        const present = [...new Set(token.present_in_frames)].sort((a, b) => a - b);
+        const absent = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((index) => !present.includes(index));
+        lines.push(
+          absent.length === 0
+            ? "  Present in frames: all 9 frames"
+            : `  Present in frames: ${present.join(", ")}\n  Must NOT appear in frames: ${absent.join(", ")}`
+        );
+      }
     }
   }
 
