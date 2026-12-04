@@ -12,7 +12,8 @@ import {
   STYLE_DNA_SYSTEM_PROMPT,
 } from "@/lib/ai/prompts";
 import { prisma } from "@/lib/db/prisma";
-import { AIProviderNotConfiguredError, LlmProvidersFailedError } from "@/lib/ai/errors";
+import { AIProviderEndpointError, AIProviderNotConfiguredError, LlmProvidersFailedError } from "@/lib/ai/errors";
+import { DEFAULT_LLM_TIMEOUT_MS, getLlmTimeoutMs } from "@/lib/ai/deadline";
 import { STYLE_DNA_FIXTURE } from "../support/llm-fixtures";
 import { clearProviderEnv, useProviderStub } from "../support/provider-env";
 import { createProject } from "@/lib/db/repositories/project-repository";
@@ -319,6 +320,169 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
       );
       expect(result.provider).toBe("anthropic");
       expect(providerStub().requests.map((r) => r.path)).toEqual(["/anthropic/v1/messages"]);
+    });
+  });
+
+  describe("Request deadline (fix:llm-request-timeout)", () => {
+    const AnswerSchema = z.object({ ok: z.boolean() });
+    type FetchInit = Parameters<typeof fetch>[1];
+
+    /** Like fetch on a dead connection: settles only when the signal aborts, with the abort reason. */
+    const hangUntilAborted = (init: FetchInit) =>
+      new Promise<never>((_, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => reject(signal.reason));
+      });
+    const openAiAnswer = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: '{"ok":true}' } }],
+        usage: { prompt_tokens: 100, completion_tokens: 10 },
+      }),
+    });
+    const anthropicAnswer = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: [{ text: '{"ok":true}' }], usage: { input_tokens: 100, output_tokens: 10 } }),
+    });
+    const complete = (fetchFn: unknown, projectId?: string) =>
+      generateStructuredCompletion({
+        systemPrompt: "System",
+        userPrompt: "User",
+        schema: AnswerSchema,
+        operation: "deadline_test",
+        projectId,
+        fetchFn: fetchFn as typeof fetch,
+      });
+    const usageRows = (projectId: string) =>
+      prisma.providerUsageLog.findMany({ where: { projectId }, orderBy: { createdAt: "asc" } });
+
+    beforeEach(() => {
+      process.env.OPENAI_API_KEY = "sk-test-openai-key";
+      process.env.ANTHROPIC_API_KEY = "sk-ant-test-key";
+      delete process.env.LLM_TIMEOUT_MS;
+    });
+
+    it("has a 90 s default and ignores LLM_TIMEOUT_MS values that are not a positive integer", () => {
+      expect(DEFAULT_LLM_TIMEOUT_MS).toBe(90_000);
+      expect(getLlmTimeoutMs()).toBe(90_000);
+      for (const bad of ["abc", "0", "-5", "1.5", "1e3", "", "   ", "5000ms", "Infinity"]) {
+        process.env.LLM_TIMEOUT_MS = bad;
+        expect(getLlmTimeoutMs(), `"${bad}"`).toBe(90_000);
+      }
+      process.env.LLM_TIMEOUT_MS = " 7000 ";
+      expect(getLlmTimeoutMs()).toBe(7000);
+      process.env.LLM_TIMEOUT_MS = "99999999999999";
+      expect(getLlmTimeoutMs()).toBe(2_147_483_647);
+    });
+
+    it("fails over to Anthropic when the OpenAI request never settles, and aborts that request", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const project = await createProject({ title: "LLM deadline failover" });
+      let openAiSignal: AbortSignal | undefined;
+      const fetchFn = vi.fn(async (url: unknown, init: FetchInit) => {
+        if (String(url).includes("openai.com")) {
+          openAiSignal = init?.signal ?? undefined;
+          return hangUntilAborted(init);
+        }
+        return anthropicAnswer();
+      });
+
+      const started = performance.now();
+      const result = await complete(fetchFn, project.id);
+      const elapsed = performance.now() - started;
+
+      expect(result.provider).toBe("anthropic");
+      expect(result.data).toEqual({ ok: true });
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(openAiSignal?.aborted).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(140);
+      expect(elapsed).toBeLessThan(2000);
+      expect((await usageRows(project.id)).map((row) => [row.provider, row.success])).toEqual([
+        ["openai", false],
+        ["anthropic", true],
+      ]);
+    });
+
+    it("fails over as well when the hung fetch ignores the abort signal", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (url: unknown) =>
+        String(url).includes("openai.com") ? new Promise<never>(() => undefined) : anthropicAnswer()
+      );
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("anthropic");
+    });
+
+    it("covers the body read: headers arrive but the body never does", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (url: unknown) =>
+        String(url).includes("openai.com")
+          ? { ok: true, status: 200, json: () => new Promise<never>(() => undefined) }
+          : anthropicAnswer()
+      );
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("anthropic");
+    });
+
+    it("throws LlmProvidersFailedError with both timeout texts after two deadlines when both hang", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (_url: unknown, init: FetchInit) => hangUntilAborted(init));
+
+      const started = performance.now();
+      const error = await complete(fetchFn).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+
+      expect(error).toBeInstanceOf(LlmProvidersFailedError);
+      expect((error as LlmProvidersFailedError).providerErrors).toEqual([
+        "OpenAI: request timed out after 150 ms",
+        "Anthropic: request timed out after 150 ms",
+      ]);
+      expect(elapsed).toBeGreaterThanOrEqual(290);
+      expect(elapsed).toBeLessThan(2000);
+    });
+
+    it("fails after one deadline when only one provider is configured and it hangs", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      delete process.env.OPENAI_API_KEY;
+      const fetchFn = vi.fn(async (_url: unknown, init: FetchInit) => hangUntilAborted(init));
+
+      const started = performance.now();
+      const error = await complete(fetchFn).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+
+      expect(error).toBeInstanceOf(LlmProvidersFailedError);
+      expect((error as LlmProvidersFailedError).providerErrors).toEqual(["Anthropic: request timed out after 150 ms"]);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(elapsed).toBeGreaterThanOrEqual(140);
+      expect(elapsed).toBeLessThan(290);
+    });
+
+    it("leaves a slow answer under the deadline alone", async () => {
+      process.env.LLM_TIMEOUT_MS = "2000";
+      const fetchFn = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return openAiAnswer();
+      });
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("openai");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("applies the default when LLM_TIMEOUT_MS is invalid: a call slower than the bad value still succeeds", async () => {
+      process.env.LLM_TIMEOUT_MS = "0";
+      const fetchFn = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return openAiAnswer();
+      });
+      expect((await complete(fetchFn)).provider).toBe("openai");
+    });
+
+    it("still stops on a broken base URL setting instead of failing over", async () => {
+      process.env.OPENAI_BASE_URL = "not a url";
+      const fetchFn = vi.fn(async () => anthropicAnswer());
+      await expect(complete(fetchFn)).rejects.toBeInstanceOf(AIProviderEndpointError);
+      expect(fetchFn).not.toHaveBeenCalled();
     });
   });
 });

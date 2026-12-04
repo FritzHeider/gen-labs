@@ -1,3 +1,4 @@
+import { readTimeoutVariable, withDeadline } from "../deadline";
 import { AIProviderTimeoutError } from "../errors";
 import { AIOperation, AIProviderName } from "./types";
 
@@ -15,18 +16,6 @@ export const DEFAULT_PROVIDER_TIMEOUT_MS: Record<AIOperation, number> = {
   foley_audio: 120_000,
   video_gen: 300_000,
 };
-
-/** Largest delay a Node timer takes without overflowing to 1 ms. */
-const MAX_TIMER_MS = 2_147_483_647;
-
-function readTimeoutVariable(name: string): number | null {
-  const raw = process.env[name]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) {
-    return null;
-  }
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : null;
-}
 
 /**
  * Deadline in milliseconds for one provider call, read from the environment at call time:
@@ -54,26 +43,5 @@ export async function withProviderDeadline<T>(
   run: (signal: AbortSignal, timeoutMs: number) => Promise<T>
 ): Promise<T> {
   const timeoutMs = getProviderTimeoutMs(operation);
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = new AIProviderTimeoutError(provider, operation, timeoutMs);
-      // Reject first, so the caller sees the timeout and not the abort error of the fetch.
-      reject(error);
-      controller.abort(error);
-    }, timeoutMs);
-  });
-
-  // `run` is called inside a promise chain so that a synchronous throw is a rejection too.
-  const work = Promise.resolve().then(() => run(controller.signal, timeoutMs));
-  // After a timeout the abandoned call usually rejects with the abort error; nobody awaits it.
-  work.catch(() => undefined);
-
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return withDeadline(timeoutMs, () => new AIProviderTimeoutError(provider, operation, timeoutMs), run);
 }

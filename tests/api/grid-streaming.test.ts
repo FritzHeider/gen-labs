@@ -1000,6 +1000,51 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
     });
   });
 
+  describe("LLM provider that stops answering (fix:llm-request-timeout)", () => {
+    const llmCalls = () => providerStub().requests.filter((r) => r.provider === "openai" || r.provider === "anthropic");
+
+    it("plans the grid on Anthropic when the OpenAI request hangs past the deadline", async () => {
+      process.env.LLM_TIMEOUT_MS = "300";
+      providerStub().delay({ provider: "openai", ms: 20_000 });
+
+      const started = performance.now();
+      const res = await postGenerate({ projectId: testProjectId, userPrompt: "A quiet harbor at dawn" });
+      expect(performance.now() - started).toBeLessThan(5000);
+      expect(res.status).toBe(201);
+      const { gridId } = await res.json();
+      createdGridIds.add(gridId);
+
+      expect(llmCalls().map((r) => r.provider)).toEqual(["openai", "anthropic"]);
+      expect(llmCalls()[1].status).toBe(200);
+      // The held OpenAI request was dropped by the app, not answered
+      await vi.waitFor(() => expect(llmCalls()[0].closedByClient).toBe(true), { timeout: 2000 });
+      expect(llmCalls()[0].status).toBe(0);
+
+      const events = await waitForTerminal(gridId);
+      expect(events.at(-1)).toMatchObject({ type: "grid_completed" });
+    });
+
+    it("answers 502 with both timeout texts, promptly, when both LLM providers hang", async () => {
+      process.env.LLM_TIMEOUT_MS = "300";
+      providerStub().delay({ provider: "openai", ms: 20_000 });
+      providerStub().delay({ provider: "anthropic", ms: 20_000 });
+
+      const started = performance.now();
+      const res = await postGenerate({ projectId: testProjectId, userPrompt: "A quiet harbor at dawn" });
+      const elapsed = performance.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(590);
+      expect(elapsed).toBeLessThan(5000);
+
+      expect(res.status).toBe(502);
+      const json = await res.json();
+      expect(json.error).toContain("OpenAI: request timed out after 300 ms");
+      expect(json.error).toContain("Anthropic: request timed out after 300 ms");
+      expect((await getGridById(json.gridId))?.status).toBe("failed");
+      await vi.waitFor(() => expect(llmCalls().every((r) => r.closedByClient)).toBe(true), { timeout: 2000 });
+      expect(llmCalls()).toHaveLength(2);
+    });
+  });
+
   describe("Remote asset loading guard", () => {
     it("classifies private, loopback and link-local addresses", () => {
       for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "::ffff:7f00:1"]) {

@@ -9,7 +9,13 @@ import {
   buildStyleDnaPrompt,
 } from "./prompts";
 import { getProviderBaseUrl } from "./endpoints";
-import { AIProviderEndpointError, AIProviderNotConfiguredError, LlmProvidersFailedError } from "./errors";
+import { getLlmTimeoutMs, withDeadline } from "./deadline";
+import {
+  AIProviderEndpointError,
+  AIProviderNotConfiguredError,
+  LlmProvidersFailedError,
+  LlmRequestTimeoutError,
+} from "./errors";
 
 export type LlmProvider = "openai" | "anthropic";
 
@@ -101,7 +107,8 @@ function estimateAnthropicCost(usage?: { input_tokens?: number; output_tokens?: 
 async function callOpenAi<T>(
   options: StructuredCompletionOptions<T>,
   apiKey: string,
-  fetcher: typeof fetch
+  fetcher: typeof fetch,
+  signal: AbortSignal
 ): Promise<StructuredCompletionResult<T>> {
   const model = options.model || process.env.OPENAI_MODEL || "gpt-4o";
   const startTime = Date.now();
@@ -135,6 +142,7 @@ async function callOpenAi<T>(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
 
   const latencyMs = Date.now() - startTime;
@@ -172,7 +180,8 @@ async function callOpenAi<T>(
 async function callAnthropic<T>(
   options: StructuredCompletionOptions<T>,
   apiKey: string,
-  fetcher: typeof fetch
+  fetcher: typeof fetch,
+  signal: AbortSignal
 ): Promise<StructuredCompletionResult<T>> {
   const model = options.model || process.env.ANTHROPIC_MODEL || "claude-3-5-sonnet-20241022";
   const startTime = Date.now();
@@ -235,6 +244,7 @@ async function callAnthropic<T>(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
 
   const latencyMs = Date.now() - startTime;
@@ -266,6 +276,20 @@ async function callAnthropic<T>(
   };
 }
 
+/**
+ * Runs one provider attempt under the LLM deadline (`LLM_TIMEOUT_MS`, default 90 s). The deadline
+ * covers the request, the body read, JSON parsing and the schema check; when it passes, the fetch
+ * is aborted and the attempt fails with `LlmRequestTimeoutError`.
+ */
+function callWithLlmDeadline<T>(
+  provider: LlmProvider,
+  operation: string,
+  run: (signal: AbortSignal) => Promise<StructuredCompletionResult<T>>
+): Promise<StructuredCompletionResult<T>> {
+  const timeoutMs = getLlmTimeoutMs();
+  return withDeadline(timeoutMs, () => new LlmRequestTimeoutError(provider, operation, timeoutMs), run);
+}
+
 const LLM_KEY_VARIABLES = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
 
 /** True when at least one LLM provider has its API key set. */
@@ -283,7 +307,8 @@ export function assertLlmConfigured(): void {
 /**
  * Universal Structured Completion with Automatic Failover:
  * Primary: OpenAI (`gpt-4o`) -> Fallback: Anthropic (`claude-3-5-sonnet-20241022`)
- * Fully logs telemetry and handles multimodal base64 / URL payloads.
+ * Each provider attempt runs under its own deadline (`LLM_TIMEOUT_MS`); a timeout fails over like
+ * any other provider error. Logs telemetry and handles multimodal base64 / URL payloads.
  */
 export async function generateStructuredCompletion<T>(
   options: StructuredCompletionOptions<T>
@@ -305,7 +330,9 @@ export async function generateStructuredCompletion<T>(
   for (const provider of providerOrder) {
     if (provider === "openai" && openAiKey) {
       try {
-        const result = await callOpenAi(options, openAiKey, fetcher);
+        const result = await callWithLlmDeadline("openai", operation, (signal) =>
+          callOpenAi(options, openAiKey, fetcher, signal)
+        );
         try {
           await logProviderUsage({
             projectId: options.projectId,
@@ -339,7 +366,9 @@ export async function generateStructuredCompletion<T>(
       }
     } else if (provider === "anthropic" && anthropicKey) {
       try {
-        const result = await callAnthropic(options, anthropicKey, fetcher);
+        const result = await callWithLlmDeadline("anthropic", operation, (signal) =>
+          callAnthropic(options, anthropicKey, fetcher, signal)
+        );
         try {
           await logProviderUsage({
             projectId: options.projectId,

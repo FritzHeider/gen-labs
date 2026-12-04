@@ -5,6 +5,7 @@ import {
   getProviderTimeoutMs,
   withProviderDeadline,
 } from "@/lib/ai/providers/request-timeout";
+import { withDeadline } from "@/lib/ai/deadline";
 import { AIOperation } from "@/lib/ai/providers/types";
 
 const OPERATIONS: AIOperation[] = [
@@ -143,6 +144,24 @@ describe("Provider request deadline (fix:image-provider-request-timeout)", () =>
 
       vi.advanceTimersByTime(10 * 60_000);
       expect(seen?.aborted).toBe(false);
+    });
+  });
+
+  describe("withDeadline (generic helper behind the provider and LLM deadlines)", () => {
+    it("rejects with the error it is given, aborts the signal with it, and builds it only on timeout", async () => {
+      const makeError = vi.fn(() => new Error("custom deadline"));
+      let seen: AbortSignal | undefined;
+      const error = await withDeadline(30, makeError, (signal) => {
+        seen = signal;
+        return new Promise<never>(() => undefined);
+      }).catch((e: unknown) => e);
+      expect((error as Error).message).toBe("custom deadline");
+      expect(seen?.reason).toBe(error);
+      expect(makeError).toHaveBeenCalledTimes(1);
+
+      const unused = vi.fn(() => new Error("never"));
+      await expect(withDeadline(5000, unused, async (_signal, timeoutMs) => timeoutMs)).resolves.toBe(5000);
+      expect(unused).not.toHaveBeenCalled();
     });
   });
 });

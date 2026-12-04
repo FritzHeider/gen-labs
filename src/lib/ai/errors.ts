@@ -58,3 +58,22 @@ export class AIProviderTimeoutError extends Error {
     this.timeoutMs = timeoutMs;
   }
 }
+
+/**
+ * Raised when one attempt on an LLM provider (request, body read, parsing and schema check) did not
+ * finish within `LLM_TIMEOUT_MS`. The LLM client treats it as an ordinary provider failure: the
+ * other provider is tried. The message carries no provider name, because the client prefixes it.
+ */
+export class LlmRequestTimeoutError extends Error {
+  public readonly provider: "openai" | "anthropic";
+  public readonly operation: string;
+  public readonly timeoutMs: number;
+
+  constructor(provider: "openai" | "anthropic", operation: string, timeoutMs: number) {
+    super(`request timed out after ${timeoutMs} ms`);
+    this.name = "LlmRequestTimeoutError";
+    this.provider = provider;
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+  }
+}

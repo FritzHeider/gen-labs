@@ -14,4 +14,18 @@ under 2 s, where the 1 s minimum wait leaves no margin. Those are aborted withou
 `tile_image`, `tile_inpaint`, `depth_map`, `remove_bg`; 120 s for `upscale_4k`, `foley_audio`; 300 s
 for `video_gen`. Override with `AI_PROVIDER_TIMEOUT_MS` (all operations) or
 `AI_PROVIDER_TIMEOUT_MS_<OPERATION>` (one, wins). A new adapter method must make its HTTP calls
-inside `withProviderDeadline` and pass the signal to `fetch`. The LLM client has no deadline yet.
+inside `withProviderDeadline` and pass the signal to `fetch`.
+
+## LLM request deadline
+
+Each provider attempt of the LLM client (`llm-client.ts`: OpenAI, then Anthropic, or the reverse
+when Anthropic is preferred) runs under its own deadline, covering the request, the body read, JSON
+parsing and the schema check. The timer / abort / race code is `withDeadline` in `deadline.ts`, the
+same helper `withProviderDeadline` uses. Variable: `LLM_TIMEOUT_MS`, default 90 000 ms, read at
+call time; a value that is not a positive integer is ignored. On a timeout the fetch is aborted and
+the attempt fails with `LlmRequestTimeoutError` (`request timed out after N ms`), an ordinary
+provider failure: the other provider is tried, and when every configured provider failed the client
+throws `LlmProvidersFailedError`, which the routes answer with 502. Worst case with both providers
+hung: the sum of both deadlines (180 s with the default), which can exceed a hosting platform's
+request limit; lower `LLM_TIMEOUT_MS` there. The 90 s default is an estimate, not measured against
+the real providers. The LLM path has no circuit breaker: every call tries the primary first.
