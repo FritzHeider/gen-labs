@@ -478,6 +478,105 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
       expect((await complete(fetchFn)).provider).toBe("openai");
     });
 
+    describe("usage rows (fix:llm-failed-latency)", () => {
+      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      it("records the measured time of an attempt that failed with an HTTP error, not a fixed 100 ms", async () => {
+        const project = await createProject({ title: "LLM failed latency: HTTP" });
+        const fetchFn = vi.fn(async (url: unknown) => {
+          if (String(url).includes("openai.com")) {
+            await sleep(30);
+            return { ok: false, status: 500, text: async () => "boom" };
+          }
+          return anthropicAnswer();
+        });
+        await complete(fetchFn, project.id);
+
+        const [failed, ok] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false, estimatedUsd: 0 });
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(20);
+        expect(failed.latencyMs).toBeLessThan(100);
+        expect(ok).toMatchObject({ provider: "anthropic", success: true });
+        expect(ok.latencyMs).toBeLessThan(100);
+      });
+
+      it("records about the deadline for an attempt that timed out, at no cost", async () => {
+        process.env.LLM_TIMEOUT_MS = "250";
+        const project = await createProject({ title: "LLM failed latency: timeout" });
+        const fetchFn = vi.fn(async (url: unknown, init: FetchInit) =>
+          String(url).includes("openai.com") ? hangUntilAborted(init) : anthropicAnswer()
+        );
+        await complete(fetchFn, project.id);
+
+        const [failed] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false, estimatedUsd: 0 });
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(240);
+        expect(failed.latencyMs).toBeLessThan(1000);
+      });
+
+      it("records the billed cost and the measured time when a 200 answer fails the schema", async () => {
+        const project = await createProject({ title: "LLM failed latency: schema" });
+        const fetchFn = vi.fn(async (url: unknown) => {
+          if (!String(url).includes("openai.com")) return anthropicAnswer();
+          await sleep(30);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{ message: { content: '{"ok":"not a boolean"}' } }],
+              usage: { prompt_tokens: 2000, completion_tokens: 500 },
+            }),
+          };
+        });
+        const result = await complete(fetchFn, project.id);
+        expect(result.provider).toBe("anthropic");
+
+        const [failed] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false });
+        expect(failed.estimatedUsd).toBeCloseTo(2000 * 0.0000025 + 500 * 0.00001, 6);
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(20);
+        expect(failed.latencyMs).toBeLessThan(100);
+      });
+
+      it("charges nothing for a rejected 200 answer that carries no usage block, and keeps the error texts", async () => {
+        delete process.env.ANTHROPIC_API_KEY;
+        const project = await createProject({ title: "LLM failed latency: no usage" });
+        const answers = [
+          { choices: [{ message: { content: "" } }] },
+          { choices: [{ message: { content: "not json at all" } }] },
+        ];
+        const fetchFn = vi.fn(async () => ({ ok: true, status: 200, json: async () => answers.shift() }));
+
+        const empty = await complete(fetchFn, project.id).catch((e: unknown) => e);
+        expect((empty as LlmProvidersFailedError).providerErrors).toEqual(["OpenAI: OpenAI returned empty message content"]);
+        const notJson = await complete(fetchFn, project.id).catch((e: unknown) => e);
+        expect((notJson as LlmProvidersFailedError).providerErrors[0]).toMatch(/^OpenAI: .*JSON/);
+
+        expect((await usageRows(project.id)).map((row) => [row.success, row.estimatedUsd])).toEqual([
+          [false, 0],
+          [false, 0],
+        ]);
+      });
+
+      it("includes the body read in the latency of a successful call", async () => {
+        const project = await createProject({ title: "LLM success latency" });
+        const fetchFn = vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            await sleep(150);
+            return { choices: [{ message: { content: '{"ok":true}' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } };
+          },
+        }));
+        const result = await complete(fetchFn, project.id);
+
+        expect(result.latencyMs).toBeGreaterThanOrEqual(140);
+        const [row] = await usageRows(project.id);
+        expect(row).toMatchObject({ provider: "openai", success: true, latencyMs: result.latencyMs });
+        expect(row.estimatedUsd).toBeCloseTo(100 * 0.0000025 + 10 * 0.00001, 6);
+      });
+    });
+
     it("still stops on a broken base URL setting instead of failing over", async () => {
       process.env.OPENAI_BASE_URL = "not a url";
       const fetchFn = vi.fn(async () => anthropicAnswer());

@@ -43,6 +43,44 @@ export interface StructuredCompletionResult<T> {
   estimatedUsd: number;
 }
 
+/** What one provider attempt yields; the caller adds the measured latency. */
+type ProviderAttemptResult<T> = Omit<StructuredCompletionResult<T>, "latencyMs">;
+
+/**
+ * A provider answered 2xx but its content was unusable (empty, not JSON, or not matching the
+ * schema). The call was billed, so the error carries the cost for the failed usage row.
+ */
+class LlmResponseRejectedError extends Error {
+  public readonly estimatedUsd: number;
+
+  constructor(message: string, estimatedUsd: number) {
+    super(message);
+    this.name = "LlmResponseRejectedError";
+    this.estimatedUsd = estimatedUsd;
+  }
+}
+
+/**
+ * Turns the text of a 2xx answer into validated data. `billedUsd` is the cost of the answer
+ * according to its usage block (0 when it has none) and is attached to a rejection.
+ */
+function parseStructuredContent<T>(
+  providerLabel: string,
+  rawText: unknown,
+  schema: StructuredCompletionOptions<T>["schema"],
+  billedUsd: number
+): { data: T; rawJson: string } {
+  try {
+    if (!rawText || typeof rawText !== "string") {
+      throw new Error(`${providerLabel} returned empty message content`);
+    }
+    const rawJson = cleanJsonString(rawText);
+    return { data: schema.parse(JSON.parse(rawJson)), rawJson };
+  } catch (err: unknown) {
+    throw new LlmResponseRejectedError(err instanceof Error ? err.message : String(err), billedUsd);
+  }
+}
+
 /**
  * Strips markdown code blocks, extracts JSON objects/arrays, and cleans whitespace.
  */
@@ -109,9 +147,8 @@ async function callOpenAi<T>(
   apiKey: string,
   fetcher: typeof fetch,
   signal: AbortSignal
-): Promise<StructuredCompletionResult<T>> {
+): Promise<ProviderAttemptResult<T>> {
   const model = options.model || process.env.OPENAI_MODEL || "gpt-4o";
-  const startTime = Date.now();
 
   const userContent: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
     { type: "text", text: options.userPrompt },
@@ -145,32 +182,25 @@ async function callOpenAi<T>(
     signal,
   });
 
-  const latencyMs = Date.now() - startTime;
-
   if (!response.ok) {
     const errorBody = await response.text();
     throw new Error(`OpenAI HTTP ${response.status}: ${errorBody}`);
   }
 
   const responseJson = await response.json();
-  const rawText = responseJson?.choices?.[0]?.message?.content;
-
-  if (!rawText) {
-    throw new Error("OpenAI returned empty message content");
-  }
-
-  const rawJson = cleanJsonString(rawText);
-  const parsedData = JSON.parse(rawJson);
-  const validated = options.schema.parse(parsedData);
-  const estimatedUsd = estimateOpenAiCost(responseJson?.usage);
+  const { data, rawJson } = parseStructuredContent(
+    "OpenAI",
+    responseJson?.choices?.[0]?.message?.content,
+    options.schema,
+    responseJson?.usage ? estimateOpenAiCost(responseJson.usage) : 0
+  );
 
   return {
-    data: validated,
+    data,
     rawJson,
     provider: "openai",
     model,
-    latencyMs,
-    estimatedUsd,
+    estimatedUsd: estimateOpenAiCost(responseJson?.usage),
   };
 }
 
@@ -182,9 +212,8 @@ async function callAnthropic<T>(
   apiKey: string,
   fetcher: typeof fetch,
   signal: AbortSignal
-): Promise<StructuredCompletionResult<T>> {
+): Promise<ProviderAttemptResult<T>> {
   const model = options.model || process.env.ANTHROPIC_MODEL || "claude-3-5-sonnet-20241022";
-  const startTime = Date.now();
 
   const userContent: Array<
     | { type: "text"; text: string }
@@ -247,32 +276,25 @@ async function callAnthropic<T>(
     signal,
   });
 
-  const latencyMs = Date.now() - startTime;
-
   if (!response.ok) {
     const errorBody = await response.text();
     throw new Error(`Anthropic HTTP ${response.status}: ${errorBody}`);
   }
 
   const responseJson = await response.json();
-  const rawText = responseJson?.content?.[0]?.text;
-
-  if (!rawText) {
-    throw new Error("Anthropic returned empty message content");
-  }
-
-  const rawJson = cleanJsonString(rawText);
-  const parsedData = JSON.parse(rawJson);
-  const validated = options.schema.parse(parsedData);
-  const estimatedUsd = estimateAnthropicCost(responseJson?.usage);
+  const { data, rawJson } = parseStructuredContent(
+    "Anthropic",
+    responseJson?.content?.[0]?.text,
+    options.schema,
+    responseJson?.usage ? estimateAnthropicCost(responseJson.usage) : 0
+  );
 
   return {
-    data: validated,
+    data,
     rawJson,
     provider: "anthropic",
     model,
-    latencyMs,
-    estimatedUsd,
+    estimatedUsd: estimateAnthropicCost(responseJson?.usage),
   };
 }
 
@@ -284,8 +306,8 @@ async function callAnthropic<T>(
 function callWithLlmDeadline<T>(
   provider: LlmProvider,
   operation: string,
-  run: (signal: AbortSignal) => Promise<StructuredCompletionResult<T>>
-): Promise<StructuredCompletionResult<T>> {
+  run: (signal: AbortSignal) => Promise<ProviderAttemptResult<T>>
+): Promise<ProviderAttemptResult<T>> {
   const timeoutMs = getLlmTimeoutMs();
   return withDeadline(timeoutMs, () => new LlmRequestTimeoutError(provider, operation, timeoutMs), run);
 }
@@ -328,78 +350,37 @@ export async function generateStructuredCompletion<T>(
   const errors: string[] = [];
 
   for (const provider of providerOrder) {
-    if (provider === "openai" && openAiKey) {
+    const apiKey = provider === "openai" ? openAiKey : anthropicKey;
+    if (!apiKey) continue;
+
+    // One clock per attempt: read when the attempt ends, whether it succeeded, failed or timed out.
+    const startedAt = performance.now();
+    const elapsedMs = () => Math.round(performance.now() - startedAt);
+    const logUsage = async (latencyMs: number, estimatedUsd: number, success: boolean) => {
       try {
-        const result = await callWithLlmDeadline("openai", operation, (signal) =>
-          callOpenAi(options, openAiKey, fetcher, signal)
-        );
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "openai",
-            latencyMs: result.latencyMs,
-            estimatedUsd: result.estimatedUsd,
-            success: true,
-          });
-        } catch {
-          // Non-fatal telemetry error
-        }
-        return result;
-      } catch (err: unknown) {
-        // A broken base URL setting is our own misconfiguration, not a provider failure
-        if (err instanceof AIProviderEndpointError) throw err;
-        const errorMsg = err instanceof Error ? err.message : String(err);
-        errors.push(`OpenAI: ${errorMsg}`);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "openai",
-            latencyMs: 100,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Non-fatal
-        }
+        await logProviderUsage({ projectId: options.projectId, operation, provider, latencyMs, estimatedUsd, success });
+      } catch {
+        // Telemetry must not fail the completion
       }
-    } else if (provider === "anthropic" && anthropicKey) {
-      try {
-        const result = await callWithLlmDeadline("anthropic", operation, (signal) =>
-          callAnthropic(options, anthropicKey, fetcher, signal)
-        );
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "anthropic",
-            latencyMs: result.latencyMs,
-            estimatedUsd: result.estimatedUsd,
-            success: true,
-          });
-        } catch {
-          // Non-fatal telemetry error
-        }
-        return result;
-      } catch (err: unknown) {
-        // A broken base URL setting is our own misconfiguration, not a provider failure
-        if (err instanceof AIProviderEndpointError) throw err;
-        const errorMsg = err instanceof Error ? err.message : String(err);
-        errors.push(`Anthropic: ${errorMsg}`);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "anthropic",
-            latencyMs: 100,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Non-fatal
-        }
-      }
+    };
+
+    try {
+      const attempt = await callWithLlmDeadline(provider, operation, (signal) =>
+        provider === "openai"
+          ? callOpenAi(options, apiKey, fetcher, signal)
+          : callAnthropic(options, apiKey, fetcher, signal)
+      );
+      const result: StructuredCompletionResult<T> = { ...attempt, latencyMs: elapsedMs() };
+      await logUsage(result.latencyMs, result.estimatedUsd, true);
+      return result;
+    } catch (err: unknown) {
+      const latencyMs = elapsedMs();
+      // A broken base URL setting is our own misconfiguration, not a provider failure
+      if (err instanceof AIProviderEndpointError) throw err;
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      errors.push(`${provider === "openai" ? "OpenAI" : "Anthropic"}: ${errorMsg}`);
+      // An answer we rejected was still billed; errors before any answer cost nothing
+      await logUsage(latencyMs, err instanceof LlmResponseRejectedError ? err.estimatedUsd : 0, false);
     }
   }
 
