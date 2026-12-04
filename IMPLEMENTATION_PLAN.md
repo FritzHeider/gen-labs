@@ -12,7 +12,7 @@
 
 ## Phase 3: Progressive 3×3 Grid Streaming, Custom Presets & Multi-Asset Composition
 - [x] **3.1 Progressive SSE Grid Generation (`POST /api/grids/generate` & `GET /api/grids/[gridId]/stream`):** Implement real-time Server-Sent Events streaming so each of the 9 tiles renders onto the user's canvas the instant it finishes, supporting all 7 built-in workflow presets (`cinematic_default`, `youtube_thumbnail`, `narrative_storyboard`, `product_commercial`, `anime_animation`, `game_environment`, `architectural_viz`) plus user-defined `CustomWorkflowPreset` templates.
-- [x] **3.2 Multi-Subject Asset Locker & Spatial Slot Assignment:** Upgrade Asset Locker API (`CRUD /api/assets`) to support up to 3 simultaneous `AssetLockerItem` tokens per grid (e.g., Character A + Character B + Product Prop) with per-frame presence rules and automatic background removal (`POST /api/assets/[assetId]/remove-bg`).
+- [ ] **3.2 Multi-Subject Asset Locker & Spatial Slot Assignment:** Upgrade Asset Locker API (`CRUD /api/assets`) to support up to 3 simultaneous `AssetLockerItem` tokens per grid (e.g., Character A + Character B + Product Prop) with per-frame presence rules and automatic background removal (`POST /api/assets/[assetId]/remove-bg`).
 - [ ] **3.3 Undo/Redo Command Stack & Frame Reordering API:** Implement `POST /api/grids/[gridId]/reorder` (drag-and-drop swap of tile positions 1–9 with automatic contact-sheet re-stitching) and `POST /api/grids/[gridId]/history/[actionId]/restore` (non-destructive version history rollback).
 
 ## Phase 4: Precision Tile Editing, Masked Inpainting & 3D Camera Controls
