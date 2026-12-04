@@ -34,3 +34,27 @@ export class AIProviderEndpointError extends Error {
     this.variable = variable;
   }
 }
+
+const TIMEOUT_PROVIDER_LABELS: Record<"fal" | "replicate", string> = {
+  fal: "Fal.ai",
+  replicate: "Replicate",
+};
+
+/**
+ * Raised when one call to an image / video / audio provider (request, body read and any polling)
+ * did not finish within its deadline. The failover registry treats it as an ordinary provider
+ * failure: it counts against the circuit and the next provider is tried.
+ */
+export class AIProviderTimeoutError extends Error {
+  public readonly provider: "fal" | "replicate";
+  public readonly operation: string;
+  public readonly timeoutMs: number;
+
+  constructor(provider: "fal" | "replicate", operation: string, timeoutMs: number) {
+    super(`[${TIMEOUT_PROVIDER_LABELS[provider]}] ${operation} timed out after ${timeoutMs} ms`);
+    this.name = "AIProviderTimeoutError";
+    this.provider = provider;
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+  }
+}

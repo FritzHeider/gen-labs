@@ -1,4 +1,5 @@
 import {
+  AIOperation,
   AIProviderAdapter,
   AIProviderName,
   GenerateImageOptions,
@@ -17,6 +18,7 @@ import {
   GenerateFoleyResult,
 } from "./types";
 import { getProviderBaseUrl } from "../endpoints";
+import { withProviderDeadline } from "./request-timeout";
 
 export class FalProviderAdapter implements AIProviderAdapter {
   public readonly name: AIProviderName = "fal";
@@ -42,6 +44,38 @@ export class FalProviderAdapter implements AIProviderAdapter {
     return optionsFetchFn ?? this.defaultFetchFn;
   }
 
+  /**
+   * One synchronous model call: POST, status check and body read, all under the deadline of the
+   * operation (see `request-timeout.ts`). The request is aborted when the deadline passes.
+   */
+  private callModel<T>(
+    operation: AIOperation,
+    label: string,
+    model: string,
+    payload: Record<string, unknown>,
+    fetchFn: typeof fetch,
+    apiKey: string
+  ): Promise<T> {
+    return withProviderDeadline("fal", operation, async (signal) => {
+      const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Key ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`[Fal.ai] ${label} failed (${res.status}): ${errText}`);
+      }
+
+      return (await res.json()) as T;
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // 1. Image Generation (tile_image) — default: fal-ai/flux-pro
   // ---------------------------------------------------------------------------
@@ -64,24 +98,10 @@ export class FalProviderAdapter implements AIProviderAdapter {
       enable_safety_checker: false,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Image generation failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       images?: Array<{ url: string; width?: number; height?: number }>;
       seed?: number;
-    };
+    }>("tile_image", "Image generation", model, payload, fetchFn, apiKey);
 
     const firstImage = data.images?.[0];
     if (!firstImage?.url) {
@@ -122,24 +142,10 @@ export class FalProviderAdapter implements AIProviderAdapter {
       face_enhance: options.faceEnhance ?? false,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Upscaling failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       image?: { url: string; width?: number; height?: number };
       images?: Array<{ url: string; width?: number; height?: number }>;
-    };
+    }>("upscale_4k", "Upscaling", model, payload, fetchFn, apiKey);
 
     const imageUrl = data.image?.url ?? data.images?.[0]?.url;
     if (!imageUrl) {
@@ -179,24 +185,10 @@ export class FalProviderAdapter implements AIProviderAdapter {
       seed: options.seed,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Inpainting failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       image?: { url: string };
       images?: Array<{ url: string }>;
-    };
+    }>("tile_inpaint", "Inpainting", model, payload, fetchFn, apiKey);
 
     const imageUrl = data.image?.url ?? data.images?.[0]?.url;
     if (!imageUrl) {
@@ -228,24 +220,10 @@ export class FalProviderAdapter implements AIProviderAdapter {
       image_url: options.imageUrl,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Depth estimation failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       image?: { url: string };
       depth_map?: { url: string };
-    };
+    }>("depth_map", "Depth estimation", model, payload, fetchFn, apiKey);
 
     const depthMapUrl = data.depth_map?.url ?? data.image?.url;
     if (!depthMapUrl) {
@@ -277,23 +255,9 @@ export class FalProviderAdapter implements AIProviderAdapter {
       image_url: options.imageUrl,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Background removal failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       image?: { url: string };
-    };
+    }>("remove_bg", "Background removal", model, payload, fetchFn, apiKey);
 
     const cutoutImageUrl = data.image?.url;
     if (!cutoutImageUrl) {
@@ -329,23 +293,9 @@ export class FalProviderAdapter implements AIProviderAdapter {
       duration: durationSeconds >= 10 ? "10" : "5",
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Video generation failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       video?: { url: string };
-    };
+    }>("video_gen", "Video generation", model, payload, fetchFn, apiKey);
 
     const videoUrl = data.video?.url;
     if (!videoUrl) {
@@ -381,23 +331,9 @@ export class FalProviderAdapter implements AIProviderAdapter {
       video_url: options.referenceVideoUrl,
     };
 
-    const res = await fetchFn(`${getProviderBaseUrl("fal")}/${model}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Fal.ai] Foley audio generation failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await this.callModel<{
       audio?: { url: string };
-    };
+    }>("foley_audio", "Foley audio generation", model, payload, fetchFn, apiKey);
 
     const audioUrl = data.audio?.url;
     if (!audioUrl) {

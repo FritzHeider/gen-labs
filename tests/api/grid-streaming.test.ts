@@ -934,6 +934,72 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
     });
   });
 
+  describe("Provider that stops answering (fix:image-provider-request-timeout)", () => {
+    const imageCalls = () => providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+
+    it("completes the grid on Replicate when every Fal request hangs past the deadline", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "300";
+      providerStub().delay({ provider: "fal", ms: 20_000, times: 9 });
+
+      const grid = await createPlannedGrid(testProjectId);
+      const started = performance.now();
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(performance.now() - started).toBeLessThan(10_000);
+
+      expect(outcome.status).toBe("completed");
+      const events = gridStreamManager.getHistory(grid.id);
+      expect(events.filter((e) => e.type === "tile_completed")).toHaveLength(9);
+      expect(events.filter((e) => e.type === "tile_failed")).toHaveLength(0);
+      expect(events.at(-1)).toMatchObject({ type: "grid_completed" });
+
+      expect(imageCalls().filter((r) => r.provider === "replicate").map((r) => r.status)).toEqual(
+        Array.from({ length: 9 }, () => 201)
+      );
+      // Every Fal request that was sent was dropped by the app; none was answered
+      const falCalls = imageCalls().filter((r) => r.provider === "fal");
+      expect(falCalls.length).toBeGreaterThanOrEqual(1);
+      expect(falCalls.length).toBeLessThanOrEqual(9);
+      await vi.waitFor(() => expect(falCalls.every((r) => r.closedByClient)).toBe(true), { timeout: 2000 });
+      expect(falCalls.every((r) => r.status === 0)).toBe(true);
+
+      const dbGrid = await getGridById(grid.id);
+      expect(dbGrid?.status).toBe("completed");
+      expect(dbGrid?.frames.filter((f) => f.imageUrl.length > 0)).toHaveLength(9);
+    });
+
+    it("fails the grid with the timeout text, promptly, when both providers hang", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "300";
+      providerStub().delay({ provider: "fal", ms: 20_000, times: 9 });
+      providerStub().delay({ provider: "replicate", ms: 20_000, times: 9 });
+
+      const grid = await createPlannedGrid(testProjectId);
+      const started = performance.now();
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(performance.now() - started).toBeLessThan(10_000);
+
+      expect(outcome.status).toBe("failed");
+      const events = gridStreamManager.getHistory(grid.id);
+      expect(events.at(-1)).toMatchObject({ type: "grid_failed" });
+      const failures = events.filter((e) => e.type === "tile_failed");
+      expect(failures).toHaveLength(9);
+      const text = JSON.stringify(failures);
+      expect(text).toContain("[Fal.ai] tile_image timed out after 300 ms");
+      expect(text).toContain("[Replicate] tile_image timed out after 300 ms");
+      await vi.waitFor(() => expect(imageCalls().every((r) => r.closedByClient)).toBe(true), { timeout: 2000 });
+    });
+
+    it("leaves a slow answer under the deadline alone: the grid completes on Fal", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "5000";
+      providerStub().delay({ provider: "fal", ms: 300, times: 9 });
+
+      const grid = await createPlannedGrid(testProjectId);
+      const outcome = await startGridTileGeneration(grid.id);
+
+      expect(outcome.status).toBe("completed");
+      expect(imageCalls().map((r) => [r.provider, r.status])).toEqual(Array.from({ length: 9 }, () => ["fal", 200]));
+    });
+  });
+
   describe("Remote asset loading guard", () => {
     it("classifies private, loopback and link-local addresses", () => {
       for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "::ffff:7f00:1"]) {

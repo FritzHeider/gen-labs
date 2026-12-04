@@ -504,6 +504,111 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
   // =========================================================================
   // 6. Concurrent calls after an outage (fix:circuit-half-open-concurrency)
   // =========================================================================
+  describe("Provider Registry: a provider call that times out (fix:image-provider-request-timeout)", () => {
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    afterEach(() => {
+      delete process.env.AI_PROVIDER_TIMEOUT_MS;
+    });
+
+    /** Fal never answers (and honours the abort signal, like the real fetch); Replicate answers at once. */
+    function hungFalFetch() {
+      const counts = { fal: 0, replicate: 0, falAborted: 0 };
+      const fetchFn = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("fal.run")) {
+          counts.fal += 1;
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              counts.falAborted += 1;
+              reject(init.signal?.reason);
+            });
+          });
+        }
+        counts.replicate += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 201,
+          json: async () => ({ id: "rep-ok", status: "succeeded", output: "https://replicate.delivery/after-timeout.png" }),
+        } as unknown as Response);
+      }) as typeof fetch;
+      return { fetchFn, counts };
+    }
+
+    it("fails over to Replicate, counts the timeout against Fal's circuit and logs a failed usage row with the real latency", async () => {
+      process.env.FAL_KEY = "fal-key";
+      process.env.REPLICATE_API_TOKEN = "replicate-key";
+      process.env.AI_PROVIDER_TIMEOUT_MS = "150";
+      const { fetchFn, counts } = hungFalFetch();
+      const project = await createProject({ title: "Timeout Failover Project" });
+      const registry = new AIProviderRegistry({
+        circuitBreakerConfig: { failureThreshold: 3 },
+        falAdapter: new FalProviderAdapter(fetchFn),
+        replicateAdapter: new ReplicateProviderAdapter(fetchFn),
+      });
+
+      const started = performance.now();
+      const result = await registry.generateImage({ prompt: "tile", projectId: project.id });
+      expect(performance.now() - started).toBeLessThan(2000);
+
+      expect(result.provider).toBe("replicate");
+      expect(result.imageUrl).toBe("https://replicate.delivery/after-timeout.png");
+      expect(counts).toEqual({ fal: 1, replicate: 1, falAborted: 1 });
+      const falStats = registry.getCircuitBreaker().getStats("fal");
+      expect(falStats).toMatchObject({ state: "closed", failureCount: 1 });
+
+      const logs = await prisma.providerUsageLog.findMany({ where: { projectId: project.id }, orderBy: { createdAt: "asc" } });
+      expect(logs.map((log) => [log.provider, log.success])).toEqual([
+        ["fal", false],
+        ["replicate", true],
+      ]);
+      expect(logs[0].latencyMs).toBeGreaterThanOrEqual(140);
+      expect(logs[0].latencyMs).toBeLessThan(2000);
+    });
+
+    it("reports the timeout text when both providers hang", async () => {
+      process.env.FAL_KEY = "fal-key";
+      process.env.REPLICATE_API_TOKEN = "replicate-key";
+      process.env.AI_PROVIDER_TIMEOUT_MS = "100";
+      const hung: typeof fetch = () => new Promise<Response>(() => undefined);
+      const registry = new AIProviderRegistry({
+        falAdapter: new FalProviderAdapter(hung),
+        replicateAdapter: new ReplicateProviderAdapter(hung),
+      });
+      const error = await registry.generateImage({ prompt: "tile" }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AIProviderFailoverError);
+      expect((error as Error).message).toContain("[fal: [Fal.ai] tile_image timed out after 100 ms]");
+      expect((error as Error).message).toContain("[replicate: [Replicate] tile_image timed out after 100 ms]");
+    });
+
+    it("a hung trial call after a cooldown ends at the deadline, so the waiting calls move to the fallback at once", async () => {
+      process.env.FAL_KEY = "fal-key";
+      process.env.REPLICATE_API_TOKEN = "replicate-key";
+      process.env.AI_PROVIDER_TIMEOUT_MS = "200";
+      const { fetchFn, counts } = hungFalFetch();
+      const registry = new AIProviderRegistry({
+        // The default wait for a trial call is 60 s; the test would time out if the waiters used it
+        circuitBreakerConfig: { failureThreshold: 1, resetTimeoutMs: 20 },
+        falAdapter: new FalProviderAdapter(fetchFn),
+        replicateAdapter: new ReplicateProviderAdapter(fetchFn),
+      });
+      registry.getCircuitBreaker().recordFailure("fal", new Error("outage"));
+      await sleep(30);
+      expect(registry.getCircuitBreaker().getState("fal")).toBe("half-open");
+
+      const started = performance.now();
+      const results = await Promise.all(
+        Array.from({ length: 9 }, (_, i) => registry.generateImage({ prompt: `tile ${i + 1}` }))
+      );
+      const elapsed = performance.now() - started;
+
+      expect(results.map((r) => r.provider)).toEqual(Array.from({ length: 9 }, () => "replicate"));
+      expect(counts).toEqual({ fal: 1, replicate: 9, falAborted: 1 });
+      expect(elapsed).toBeGreaterThanOrEqual(190);
+      expect(elapsed).toBeLessThan(3000);
+    });
+  });
+
   describe("Provider Registry: concurrent calls while a circuit is half-open", () => {
     const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 

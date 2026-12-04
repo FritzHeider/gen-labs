@@ -34,6 +34,8 @@ export interface StubRequestRecord {
   /** When the request arrived and when its response was complete, in ms on the stub's own monotonic clock. */
   receivedAtMs: number;
   finishedAtMs: number | null;
+  /** True when the client dropped the connection before the response was complete (e.g. an aborted request). */
+  closedByClient: boolean;
 }
 
 export interface StubFailureRule {
@@ -459,7 +461,17 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     const held = delays.find((rule) => rule.provider === provider && rule.remaining > 0);
     if (held) {
       held.remaining -= 1;
-      await new Promise((resolve) => setTimeout(resolve, held.ms));
+      // The hold ends early when the client goes away or the stub closes, so no timer outlives it.
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          res.off("close", done);
+          resolve();
+        };
+        const timer = setTimeout(done, held.ms);
+        res.on("close", done);
+      });
+      if (res.destroyed) return;
     }
 
     const forced = takeFailure(provider, rawBody);
@@ -516,7 +528,10 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
           input: summarise(input),
           output: result.url,
           error: null,
-          urls: { get: `${origin}/replicate/v1/predictions/${id}` },
+          urls: {
+            get: `${origin}/replicate/v1/predictions/${id}`,
+            cancel: `${origin}/replicate/v1/predictions/${id}/cancel`,
+          },
         };
         predictions.set(id, done);
         // Like the real API: without "Prefer: wait" the answer comes back unfinished and is polled.
@@ -528,6 +543,14 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
         const found = predictions.get(poll[1]);
         if (!found) throw new StubHttpError(404, "provider stub: unknown prediction");
         return send(res, 200, found);
+      }
+      const cancel = rest.match(/^\/v1\/predictions\/([a-z0-9]+)\/cancel$/);
+      if (method === "POST" && cancel) {
+        const found = predictions.get(cancel[1]);
+        if (!found) throw new StubHttpError(404, "provider stub: unknown prediction");
+        const canceled = { ...found, status: "canceled", output: null };
+        predictions.set(cancel[1], canceled);
+        return send(res, 200, canceled);
       }
     }
 
@@ -545,11 +568,15 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       body: null,
       receivedAtMs: performance.now(),
       finishedAtMs: null,
+      closedByClient: false,
     };
     requests.push(record);
     res.on("finish", () => {
       record.status = res.statusCode;
       record.finishedAtMs = performance.now();
+    });
+    res.on("close", () => {
+      if (!res.writableFinished) record.closedByClient = true;
     });
     handle(req, res, record).catch((error: unknown) => {
       const status = error instanceof StubHttpError ? error.status : 500;

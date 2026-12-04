@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
 import { getProviderBaseUrl } from "@/lib/ai/endpoints";
-import { AIProviderEndpointError, AIProviderNotConfiguredError } from "@/lib/ai/errors";
+import { AIProviderEndpointError, AIProviderNotConfiguredError, AIProviderTimeoutError } from "@/lib/ai/errors";
 import { isLlmConfigured } from "@/lib/ai/llm-client";
 import {
   AIProviderRegistry,
@@ -197,6 +197,180 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       expect(polled.imageUrl.startsWith("data:image/png")).toBe(true);
       const last = providerStub().requests.slice(-2).map((r) => `${r.method} ${r.status}`);
       expect(last).toEqual(["POST 201", "GET 200"]);
+    });
+  });
+
+  describe("request deadline of the adapters (fix:image-provider-request-timeout)", () => {
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const imageRequests = () => providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+
+    afterEach(() => {
+      delete process.env.AI_PROVIDER_TIMEOUT_MS;
+      delete process.env.AI_PROVIDER_TIMEOUT_MS_TILE_IMAGE;
+    });
+
+    it("Fal: a held request is aborted at the deadline and reported as AIProviderTimeoutError", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "150";
+      providerStub().delay({ provider: "fal", ms: 5000 });
+
+      const started = performance.now();
+      const error = await new FalProviderAdapter().generateImage({ prompt: "held tile" }).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+
+      expect(error).toBeInstanceOf(AIProviderTimeoutError);
+      expect((error as Error).message).toBe("[Fal.ai] tile_image timed out after 150 ms");
+      expect(elapsed).toBeGreaterThanOrEqual(140);
+      expect(elapsed).toBeLessThan(2000);
+
+      // The connection was really dropped by the adapter, not left open until the stub answered
+      await vi.waitFor(() => expect(imageRequests()[0]?.closedByClient).toBe(true), { timeout: 2000 });
+      expect(imageRequests()).toHaveLength(1);
+      expect(imageRequests()[0].finishedAtMs).toBeNull();
+    });
+
+    it("Fal: the per-operation variable applies, and the other six methods run under a deadline too", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "60000";
+      process.env.AI_PROVIDER_TIMEOUT_MS_TILE_IMAGE = "120";
+      providerStub().delay({ provider: "fal", ms: 5000 });
+      await expect(new FalProviderAdapter().generateImage({ prompt: "held" })).rejects.toThrow(
+        "[Fal.ai] tile_image timed out after 120 ms"
+      );
+
+      process.env.AI_PROVIDER_TIMEOUT_MS = "100";
+      const hung: typeof fetch = () => new Promise<Response>(() => undefined);
+      const adapter = new FalProviderAdapter(hung);
+      const image = "data:image/png;base64,AAAA";
+      const outcomes = await Promise.all(
+        [
+          adapter.upscaleTile({ imageUrl: image }),
+          adapter.inpaintTile({ imageUrl: image, maskUrl: image, prompt: "p" }),
+          adapter.estimateDepth({ imageUrl: image }),
+          adapter.removeBackground({ imageUrl: image }),
+          adapter.generateVideo({ startImageUrl: image }),
+          adapter.generateFoley({ prompt: "rain" }),
+        ].map((call) => call.then(() => "resolved", (e: unknown) => (e as Error).message))
+      );
+      expect(outcomes).toEqual(
+        ["upscale_4k", "tile_inpaint", "depth_map", "remove_bg", "video_gen", "foley_audio"].map(
+          (operation) => `[Fal.ai] ${operation} timed out after 100 ms`
+        )
+      );
+    });
+
+    it("Fal: a response that is slow but under the deadline succeeds", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "3000";
+      providerStub().delay({ provider: "fal", ms: 300 });
+      const result = await new FalProviderAdapter().generateImage({ prompt: "slow but fine" });
+      expect(result.imageUrl.startsWith("data:image/png")).toBe(true);
+      expect(result.latencyMs).toBeGreaterThanOrEqual(290);
+      expect(imageRequests()[0]).toMatchObject({ status: 200, closedByClient: false });
+    });
+
+    it("Replicate: a held create request times out, and Prefer: wait is cut to the deadline", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "150";
+      providerStub().delay({ provider: "replicate", ms: 5000 });
+      const prefer: string[] = [];
+      const recordingFetch: typeof fetch = (input, init) => {
+        prefer.push(new Headers(init?.headers).get("Prefer") ?? "");
+        return fetch(input, init);
+      };
+
+      const started = performance.now();
+      const error = await new ReplicateProviderAdapter(recordingFetch).generateImage({ prompt: "held" }).catch((e: unknown) => e);
+      expect(performance.now() - started).toBeLessThan(2000);
+      expect(error).toBeInstanceOf(AIProviderTimeoutError);
+      expect((error as Error).message).toBe("[Replicate] tile_image timed out after 150 ms");
+      expect(prefer).toEqual(["wait=1"]);
+      await vi.waitFor(() => expect(imageRequests()[0]?.closedByClient).toBe(true), { timeout: 2000 });
+      // No prediction id was ever known, so there is nothing to cancel
+      await sleep(100);
+      expect(imageRequests()).toHaveLength(1);
+
+      process.env.AI_PROVIDER_TIMEOUT_MS = "45000";
+      await new ReplicateProviderAdapter(recordingFetch).generateImage({ prompt: "fine" });
+      process.env.AI_PROVIDER_TIMEOUT_MS = "300000";
+      await new ReplicateProviderAdapter(recordingFetch).generateImage({ prompt: "fine" });
+      expect(prefer.slice(1)).toEqual(["wait=45", "wait=60"]);
+    });
+
+    it("Replicate: a held poll times out and the running prediction gets one cancel request", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "400";
+      // Without "Prefer: wait" the stub answers "starting"; the first poll is then held by the stub
+      const noWaitFetch: typeof fetch = (input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.delete("Prefer");
+        if ((init?.method ?? "GET") === "GET") providerStub().delay({ provider: "replicate", ms: 5000 });
+        return fetch(input, { ...init, headers });
+      };
+      const adapter = new ReplicateProviderAdapter(noWaitFetch);
+      adapter.pollIntervalMs = 10;
+
+      const started = performance.now();
+      await expect(adapter.generateImage({ prompt: "never done" })).rejects.toThrow(
+        "[Replicate] tile_image timed out after 400 ms"
+      );
+      expect(performance.now() - started).toBeLessThan(2500);
+
+      await vi.waitFor(
+        () => expect(imageRequests().filter((r) => r.path.endsWith("/cancel")).map((r) => r.status)).toEqual([200]),
+        { timeout: 2000 }
+      );
+      const log = imageRequests().map((r) => `${r.method} ${r.path.replace(/[0-9a-f]{32}/, "ID")} ${r.status}`);
+      expect(log).toEqual([
+        "POST /replicate/v1/models/black-forest-labs/flux-1.1-pro/predictions 201",
+        "GET /replicate/v1/predictions/ID 0",
+        "POST /replicate/v1/predictions/ID/cancel 200",
+      ]);
+      expect(imageRequests()[1].closedByClient).toBe(true);
+    });
+
+    it("Replicate: a prediction that never leaves 'processing' ends at the deadline, also with a fetch that ignores the signal", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "200";
+      const calls: string[] = [];
+      const processing = {
+        id: "pred_stuck",
+        status: "processing",
+        urls: {
+          get: "https://api.replicate.com/v1/predictions/pred_stuck",
+          cancel: "https://api.replicate.com/v1/predictions/pred_stuck/cancel",
+        },
+      };
+      const stuckFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+        return { ok: true, status: 200, json: async () => processing, body: null } as unknown as Response;
+      }) as typeof fetch;
+      const adapter = new ReplicateProviderAdapter(stuckFetch);
+      adapter.pollIntervalMs = 0;
+
+      const error = await adapter.removeBackground({ imageUrl: "data:image/png;base64,AAAA" }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AIProviderTimeoutError);
+      expect((error as Error).message).toBe("[Replicate] remove_bg timed out after 200 ms");
+
+      await sleep(50);
+      const countAfterTimeout = calls.length;
+      expect(calls.filter((c) => c.startsWith("POST") && c.endsWith("/cancel"))).toHaveLength(1);
+      expect(calls.filter((c) => c.startsWith("GET")).length).toBeGreaterThan(1);
+      // The poll loop has stopped: nothing more is sent
+      await sleep(100);
+      expect(calls.length).toBe(countAfterTimeout);
+    });
+
+    it("Replicate: an unfinished prediction without a polling URL is an error that says so", async () => {
+      const noUrlFetch = (async () =>
+        ({ ok: true, status: 201, json: async () => ({ id: "pred_nourl", status: "starting" }) }) as unknown as Response) as typeof fetch;
+      await expect(new ReplicateProviderAdapter(noUrlFetch).generateImage({ prompt: "x" })).rejects.toThrow(
+        "[Replicate] Prediction pred_nourl is still starting and the response has no polling URL."
+      );
+    });
+
+    it("keeps configuration errors as they are: missing key and bad base URL are not timeouts", async () => {
+      process.env.AI_PROVIDER_TIMEOUT_MS = "100";
+      process.env.FAL_BASE_URL = "ftp://nope";
+      await expect(new FalProviderAdapter().generateImage({ prompt: "x" })).rejects.toBeInstanceOf(AIProviderEndpointError);
+      process.env.REPLICATE_BASE_URL = "ftp://nope";
+      await expect(new ReplicateProviderAdapter().generateImage({ prompt: "x" })).rejects.toBeInstanceOf(AIProviderEndpointError);
+      delete process.env.FAL_KEY;
+      await expect(new FalProviderAdapter().generateImage({ prompt: "x" })).rejects.toThrow("Missing FAL_KEY");
     });
   });
 

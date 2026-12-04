@@ -1,4 +1,5 @@
 import {
+  AIOperation,
   AIProviderAdapter,
   AIProviderName,
   GenerateImageOptions,
@@ -17,6 +18,30 @@ import {
   GenerateFoleyResult,
 } from "./types";
 import { getProviderBaseUrl } from "../endpoints";
+import { AIProviderTimeoutError } from "../errors";
+import { withProviderDeadline } from "./request-timeout";
+
+const CANCEL_TIMEOUT_MS = 5_000;
+
+/** Waits `ms`, or rejects with the signal's reason as soon as it is aborted. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  // Always a real timer, also for 0 ms: the poll loop must give the deadline timer a turn.
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 
 interface ReplicatePredictionResponse {
   id: string;
@@ -33,7 +58,6 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
   public readonly name: AIProviderName = "replicate";
   private readonly defaultFetchFn: typeof fetch;
   public pollIntervalMs: number = 500;
-  public maxPollAttempts: number = 60;
 
   constructor(fetchFn?: typeof fetch) {
     this.defaultFetchFn = fetchFn ?? globalThis.fetch;
@@ -56,71 +80,111 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
   }
 
   /**
-   * Helper that dispatches a prediction and polls until completion.
+   * Dispatches a prediction and polls until it leaves `starting` / `processing`. The create
+   * request, every poll and every body read share the one deadline of the operation (see
+   * `request-timeout.ts`). When the deadline passes, the requests are aborted and a prediction
+   * that is still running is cancelled, so it does not keep running (and being billed) unseen.
    */
   private async runPrediction(
+    operation: AIOperation,
     model: string,
     input: Record<string, unknown>,
     fetchFn: typeof fetch,
     apiKey: string
   ): Promise<ReplicatePredictionResponse> {
-    const endpoint = `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
+    let latest: ReplicatePredictionResponse | undefined;
 
-    const res = await fetchFn(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        Prefer: "wait=60",
-      },
-      body: JSON.stringify({ input }),
-    });
+    try {
+      return await withProviderDeadline("replicate", operation, async (signal, timeoutMs) => {
+        const endpoint = `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
+        // Ask the API to hold the create request until the prediction is done, but not past our deadline.
+        const waitSeconds = Math.min(60, Math.max(1, Math.floor(timeoutMs / 1000)));
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[Replicate] Prediction creation failed (${res.status}): ${errText}`);
-    }
+        const res = await fetchFn(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            Prefer: `wait=${waitSeconds}`,
+          },
+          body: JSON.stringify({ input }),
+          signal,
+        });
 
-    let prediction = (await res.json()) as ReplicatePredictionResponse;
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`[Replicate] Prediction creation failed (${res.status}): ${errText}`);
+        }
 
-    let attempts = 0;
-    while (
-      (prediction.status === "starting" || prediction.status === "processing") &&
-      attempts < this.maxPollAttempts
-    ) {
-      attempts++;
-      if (this.pollIntervalMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs));
-      }
+        let prediction = (await res.json()) as ReplicatePredictionResponse;
+        latest = prediction;
 
-      const getUrl = prediction.urls?.get;
-      if (!getUrl) {
-        break;
-      }
+        // No attempt cap: the deadline ends the loop.
+        while (prediction.status === "starting" || prediction.status === "processing") {
+          const getUrl = prediction.urls?.get;
+          if (!getUrl) {
+            throw new Error(
+              `[Replicate] Prediction ${prediction.id} is still ${prediction.status} and the response has no polling URL.`
+            );
+          }
 
-      const pollRes = await fetchFn(getUrl, {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
+          await sleep(this.pollIntervalMs, signal);
+          signal.throwIfAborted();
+
+          const pollRes = await fetchFn(getUrl, {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+            },
+            signal,
+          });
+
+          if (!pollRes.ok) {
+            const pollErr = await pollRes.text();
+            throw new Error(`[Replicate] Polling failed (${pollRes.status}): ${pollErr}`);
+          }
+
+          prediction = (await pollRes.json()) as ReplicatePredictionResponse;
+          latest = prediction;
+        }
+
+        if (prediction.status === "failed") {
+          throw new Error(`[Replicate] Prediction failed: ${prediction.error || "Unknown error"}`);
+        }
+
+        if (prediction.status === "canceled") {
+          throw new Error("[Replicate] Prediction was canceled.");
+        }
+
+        return prediction;
       });
-
-      if (!pollRes.ok) {
-        const pollErr = await pollRes.text();
-        throw new Error(`[Replicate] Polling failed (${pollRes.status}): ${pollErr}`);
+    } catch (err) {
+      if (err instanceof AIProviderTimeoutError && latest) {
+        this.cancelPrediction(latest, fetchFn, apiKey);
       }
-
-      prediction = (await pollRes.json()) as ReplicatePredictionResponse;
+      throw err;
     }
+  }
 
-    if (prediction.status === "failed") {
-      throw new Error(`[Replicate] Prediction failed: ${prediction.error || "Unknown error"}`);
+  /** Best effort, not awaited by the caller: one cancel request with its own short deadline. */
+  private cancelPrediction(
+    prediction: ReplicatePredictionResponse,
+    fetchFn: typeof fetch,
+    apiKey: string
+  ): void {
+    const cancelUrl = prediction.urls?.cancel;
+    if (!cancelUrl || (prediction.status !== "starting" && prediction.status !== "processing")) {
+      return;
     }
-
-    if (prediction.status === "canceled") {
-      throw new Error("[Replicate] Prediction was canceled.");
-    }
-
-    return prediction;
+    void Promise.resolve()
+      .then(() =>
+        fetchFn(cancelUrl, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
+        })
+      )
+      .then((res) => res.body?.cancel())
+      .catch(() => undefined);
   }
 
   private extractSingleUrl(output: unknown): string {
@@ -158,7 +222,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       input.seed = options.seed;
     }
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("tile_image", model, input, fetchFn, apiKey);
     const imageUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -192,7 +256,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       face_enhance: options.faceEnhance ?? false,
     };
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("upscale_4k", model, input, fetchFn, apiKey);
     const imageUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -227,7 +291,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       input.seed = options.seed;
     }
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("tile_inpaint", model, input, fetchFn, apiKey);
     const imageUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -255,7 +319,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       image: options.imageUrl,
     };
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("depth_map", model, input, fetchFn, apiKey);
     const depthMapUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -283,7 +347,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       image: options.imageUrl,
     };
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("remove_bg", model, input, fetchFn, apiKey);
     const cutoutImageUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -318,7 +382,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       input.end_image = options.endImageUrl;
     }
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("video_gen", model, input, fetchFn, apiKey);
     const videoUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
@@ -353,7 +417,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       input.video = options.referenceVideoUrl;
     }
 
-    const prediction = await this.runPrediction(model, input, fetchFn, apiKey);
+    const prediction = await this.runPrediction("foley_audio", model, input, fetchFn, apiKey);
     const audioUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
