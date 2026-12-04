@@ -1,17 +1,32 @@
 import { z } from "zod";
 import { WorkflowPresetEnum, AspectRatioEnum, AspectRatio } from "@/lib/ai/prompts";
+import { describeUnsafeAssetUrl } from "./image-source";
+
+function assetUrlField(fieldLabel: string) {
+  return z
+    .string()
+    .trim()
+    .superRefine((value, ctx) => {
+      if (value.length === 0) return;
+      const reason = describeUnsafeAssetUrl(value);
+      if (reason) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${fieldLabel}: ${reason}` });
+      }
+    })
+    .optional();
+}
 
 export const GenerateGridRequestSchema = z
   .object({
     projectId: z.string().min(1, "projectId is required"),
     userPrompt: z.string().optional(),
-    referenceImageUrl: z.string().optional(),
+    referenceImageUrl: assetUrlField("referenceImageUrl"),
     anchorSlot: z.number().int().min(1).max(9).default(5),
     workflowPreset: WorkflowPresetEnum.default("cinematic_default"),
-    customPresetId: z.string().optional(),
+    customPresetId: z.string().trim().min(1).optional(),
     assetLockerTokenIds: z.array(z.string()).max(3).optional(),
     colorLut: z.string().optional(),
-    customLutUrl: z.string().optional(),
+    customLutUrl: assetUrlField("customLutUrl"),
     aspectRatio: AspectRatioEnum.default("16:9"),
   })
   .refine(
@@ -24,7 +39,11 @@ export const GenerateGridRequestSchema = z
       message: "Either userPrompt or referenceImageUrl must be provided",
       path: ["userPrompt"],
     }
-  );
+  )
+  .refine((data) => data.workflowPreset !== "custom" || Boolean(data.customPresetId), {
+    message: 'workflowPreset "custom" requires customPresetId',
+    path: ["customPresetId"],
+  });
 
 export type GenerateGridInput = z.input<typeof GenerateGridRequestSchema>;
 export type GenerateGridOutput = z.output<typeof GenerateGridRequestSchema>;
@@ -73,11 +92,27 @@ export interface GridCompletedEvent {
   completedAt: string;
 }
 
-export interface GridErrorEvent {
-  type: "error";
+export interface TileFailedEvent {
+  type: "tile_failed";
   gridId: string;
+  frameIndex: number;
+  gridCoordinate: string;
   message: string;
-  frameIndex?: number;
+}
+
+export interface GridFailedEvent {
+  type: "grid_failed";
+  gridId: string;
+  status: "failed";
+  message: string;
+  failedFrameIndexes: number[];
+  failedAt: string;
+}
+
+export type GridTerminalEvent = GridCompletedEvent | GridFailedEvent;
+
+export function isTerminalGridEvent(event: GridStreamEvent): event is GridTerminalEvent {
+  return event.type === "grid_completed" || event.type === "grid_failed";
 }
 
 export type GridStreamEvent =
@@ -85,8 +120,9 @@ export type GridStreamEvent =
   | TileStartedEvent
   | TileCompletedEvent
   | CompositeReadyEvent
+  | TileFailedEvent
   | GridCompletedEvent
-  | GridErrorEvent;
+  | GridFailedEvent;
 
 export function getDimensionsForAspectRatio(aspectRatio: AspectRatio | string = "16:9"): {
   width: number;
