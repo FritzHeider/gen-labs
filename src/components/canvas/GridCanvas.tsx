@@ -1,0 +1,529 @@
+/* eslint-disable @next/next/no-img-element */
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  GripVertical,
+  History,
+  Layers,
+  Loader2,
+  Redo2,
+  RotateCcw,
+  Undo2,
+} from "lucide-react";
+import { useGridHistoryStore } from "@/stores/grid-history-store";
+
+export interface GridSlotState {
+  /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
+  id?: string;
+  frameIndex: number;
+  gridCoordinate: string;
+  shotType?: string;
+  lensAndCamera?: string;
+  focalLengthMm?: number;
+  aperture?: string;
+  directorNote?: string;
+  imageUrl?: string;
+  status: "idle" | "generating" | "completed" | "failed";
+  errorMessage?: string;
+  latencyMs?: number;
+}
+
+/** A GridFrame as the grid, reorder and restore endpoints return it (only the fields the canvas shows). */
+export interface GridFrameDto {
+  id: string;
+  frameIndex: number;
+  gridCoordinate: string;
+  shotType: string;
+  lensAndCamera: string;
+  focalLengthMm: number;
+  aperture: string;
+  directorNote: string;
+  imageUrl: string;
+}
+
+export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
+  return [...frames]
+    .sort((a, b) => a.frameIndex - b.frameIndex)
+    .map((frame) => ({
+      id: frame.id,
+      frameIndex: frame.frameIndex,
+      gridCoordinate: frame.gridCoordinate,
+      shotType: frame.shotType,
+      lensAndCamera: frame.lensAndCamera,
+      focalLengthMm: frame.focalLengthMm,
+      aperture: frame.aperture,
+      directorNote: frame.directorNote,
+      imageUrl: frame.imageUrl,
+      status: "completed" as const,
+    }));
+}
+
+interface LayoutResponse {
+  actionId: string;
+  grid: { id: string; compositeGridUrl: string; anchorSlot: number };
+  frames: GridFrameDto[];
+}
+
+interface HistoryEntry {
+  id: string;
+  actionType: string;
+  createdAt: string;
+}
+
+export interface GridCanvasProps {
+  gridId: string | null;
+  slots: GridSlotState[];
+  /** CSS aspect-ratio value of one tile, e.g. "16 / 9". */
+  tileAspectCss: string;
+  /** True once the grid is completed and nothing is generating: tiles can then be moved. */
+  editable: boolean;
+  /** Called with the server's new layout after a reorder, undo, redo or restore. */
+  onLayoutChange: (layout: { slots: GridSlotState[]; compositeGridUrl: string; anchorSlot: number }) => void;
+  onError: (message: string | null) => void;
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  reorder_tiles: "Before tile reorder",
+  restore_history: "Before restore",
+  regenerate_tile: "Before tile regeneration",
+  inpaint_tile: "Before inpaint",
+  update_notes: "Before notes update",
+};
+
+async function readError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body: unknown = await res.json();
+    if (body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+      return body.error;
+    }
+  } catch {
+    // The response body is not JSON; report the HTTP status instead
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
+/**
+ * The live 3×3 tile grid. While a grid generates it shows per-slot progress; once the grid is
+ * completed its tiles can be swapped by drag-and-drop, by Shift+Arrow on a focused tile or with the
+ * "move to slot" control, and every change can be undone, redone or restored from the history list.
+ */
+export default function GridCanvas({
+  gridId,
+  slots,
+  tileAspectCss,
+  editable,
+  onLayoutChange,
+  onError,
+}: GridCanvasProps) {
+  const undoCount = useGridHistoryStore((state) => state.undoStack.length);
+  const redoCount = useGridHistoryStore((state) => state.redoStack.length);
+  const historyPending = useGridHistoryStore((state) => state.pending);
+
+  const [busy, setBusy] = useState(false);
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const busyRef = useRef(false);
+
+  const locked = busy || historyPending;
+  const canEdit = editable && gridId !== null && !locked;
+
+  const loadHistory = useCallback(
+    async (forGridId: string) => {
+      try {
+        const res = await fetch(`/api/grids/${forGridId}/history`);
+        if (!res.ok) {
+          throw new Error(await readError(res, "Could not load the grid history"));
+        }
+        const json = await res.json();
+        if (useGridHistoryStore.getState().gridId === forGridId && Array.isArray(json.data)) {
+          setHistory(json.data as HistoryEntry[]);
+        }
+      } catch (err: unknown) {
+        onError(describeError(err));
+      }
+    },
+    [onError]
+  );
+
+  // A different grid (or none) starts with empty undo/redo stacks
+  useEffect(() => {
+    useGridHistoryStore.getState().reset(gridId);
+    setHistory([]);
+    setDragFrom(null);
+    setDragOver(null);
+  }, [gridId]);
+
+  // The history list is only meaningful for a completed grid
+  useEffect(() => {
+    if (gridId && editable) {
+      void loadHistory(gridId);
+    }
+  }, [gridId, editable, loadHistory]);
+
+  /** Sends one layout request and applies the layout the server answers with. */
+  const requestLayout = useCallback(
+    async (url: string, body: unknown, fallback: string): Promise<string> => {
+      const forGridId = gridId;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (!res.ok) {
+        throw new Error(await readError(res, fallback));
+      }
+      const json = await res.json();
+      const layout = json.data as LayoutResponse;
+      if (useGridHistoryStore.getState().gridId === forGridId) {
+        onLayoutChange({
+          slots: slotsFromFrames(layout.frames),
+          compositeGridUrl: layout.grid.compositeGridUrl,
+          anchorSlot: layout.grid.anchorSlot,
+        });
+      }
+      return layout.actionId;
+    },
+    [gridId, onLayoutChange]
+  );
+
+  /** Runs one change with the grid locked; errors are shown, never thrown. */
+  const runLocked = useCallback(
+    async (work: () => Promise<void>) => {
+      if (busyRef.current || !gridId) return;
+      busyRef.current = true;
+      setBusy(true);
+      onError(null);
+      try {
+        await work();
+      } catch (err: unknown) {
+        onError(describeError(err));
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+        void loadHistory(gridId);
+      }
+    },
+    [gridId, loadHistory, onError]
+  );
+
+  const swapSlots = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (!canEdit || !gridId || fromIndex === toIndex) return;
+      if (toIndex < 1 || toIndex > 9) return;
+      void runLocked(async () => {
+        const actionId = await requestLayout(
+          `/api/grids/${gridId}/reorder`,
+          { fromIndex, toIndex },
+          "Could not move the tile"
+        );
+        useGridHistoryStore.getState().recordAction(actionId);
+      });
+    },
+    [canEdit, gridId, requestLayout, runLocked]
+  );
+
+  const restoreViaServer = useCallback(
+    (actionId: string) =>
+      requestLayout(
+        `/api/grids/${gridId}/history/${encodeURIComponent(actionId)}/restore`,
+        undefined,
+        "Could not restore the grid"
+      ),
+    [gridId, requestLayout]
+  );
+
+  const undo = useCallback(() => {
+    if (!canEdit) return;
+    void runLocked(async () => {
+      await useGridHistoryStore.getState().undo(restoreViaServer);
+    });
+  }, [canEdit, restoreViaServer, runLocked]);
+
+  const redo = useCallback(() => {
+    if (!canEdit) return;
+    void runLocked(async () => {
+      await useGridHistoryStore.getState().redo(restoreViaServer);
+    });
+  }, [canEdit, restoreViaServer, runLocked]);
+
+  const restoreEntry = useCallback(
+    (actionId: string) => {
+      if (!canEdit) return;
+      void runLocked(async () => {
+        const recordedId = await restoreViaServer(actionId);
+        // A restore picked from the list is a new change: it can be undone, and it ends the redo line
+        useGridHistoryStore.getState().recordAction(recordedId);
+      });
+    },
+    [canEdit, restoreViaServer, runLocked]
+  );
+
+  // Cmd/Ctrl+Z undoes, Cmd/Ctrl+Shift+Z redoes (not while typing in a form field)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      if (event.key.toLowerCase() !== "z" || isTypingTarget(event.target)) return;
+      event.preventDefault();
+      if (event.shiftKey) {
+        redo();
+      } else {
+        undo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [undo, redo]);
+
+  const onTileKeyDown = (event: React.KeyboardEvent<HTMLDivElement>, slotIndex: number) => {
+    if (!event.shiftKey || event.target !== event.currentTarget) return;
+    const column = (slotIndex - 1) % 3;
+    let target: number | null = null;
+    if (event.key === "ArrowLeft" && column > 0) target = slotIndex - 1;
+    if (event.key === "ArrowRight" && column < 2) target = slotIndex + 1;
+    if (event.key === "ArrowUp" && slotIndex > 3) target = slotIndex - 3;
+    if (event.key === "ArrowDown" && slotIndex < 7) target = slotIndex + 3;
+    if (target !== null) {
+      event.preventDefault();
+      swapSlots(slotIndex, target);
+    }
+  };
+
+  return (
+    <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+          <Layers className="w-4 h-4 text-indigo-400" />
+          Live 3×3 Ideation Grid
+        </h2>
+        <div className="flex items-center gap-2">
+          {locked && (
+            <span className="text-xs text-slate-400 flex items-center gap-1.5" role="status">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+              Re-stitching...
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={undo}
+            disabled={!canEdit || undoCount === 0}
+            aria-label="Undo"
+            title="Undo (Ctrl/Cmd+Z)"
+            data-testid="grid-undo"
+            className="px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={redo}
+            disabled={!canEdit || redoCount === 0}
+            aria-label="Redo"
+            title="Redo (Ctrl/Cmd+Shift+Z)"
+            data-testid="grid-redo"
+            className="px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+            Redo
+          </button>
+          {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
+        </div>
+      </div>
+
+      {editable && (
+        <p className="text-[11px] text-slate-500">
+          Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow.
+        </p>
+      )}
+
+      <div
+        className="grid grid-cols-3 gap-3 bg-slate-950 p-3 rounded-lg border border-slate-800/80"
+        aria-busy={locked}
+        data-testid="grid-canvas"
+      >
+        {slots.map((slot) => {
+          const isDropTarget = dragFrom !== null && dragOver === slot.frameIndex && dragFrom !== slot.frameIndex;
+          return (
+            <div
+              key={slot.id ?? `slot-${slot.frameIndex}`}
+              data-testid={`grid-tile-${slot.frameIndex}`}
+              data-frame-id={slot.id}
+              style={{ aspectRatio: tileAspectCss }}
+              tabIndex={editable ? 0 : undefined}
+              aria-label={
+                editable
+                  ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move.`
+                  : undefined
+              }
+              draggable={canEdit}
+              onDragStart={(event) => {
+                if (!canEdit) {
+                  event.preventDefault();
+                  return;
+                }
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", String(slot.frameIndex));
+                setDragFrom(slot.frameIndex);
+              }}
+              onDragOver={(event) => {
+                if (dragFrom === null || !canEdit) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                if (dragOver !== slot.frameIndex) setDragOver(slot.frameIndex);
+              }}
+              onDragLeave={() => {
+                if (dragOver === slot.frameIndex) setDragOver(null);
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                const from = dragFrom;
+                setDragFrom(null);
+                setDragOver(null);
+                if (from !== null) swapSlots(from, slot.frameIndex);
+              }}
+              onDragEnd={() => {
+                setDragFrom(null);
+                setDragOver(null);
+              }}
+              onKeyDown={(event) => onTileKeyDown(event, slot.frameIndex)}
+              className={`relative rounded-md overflow-hidden bg-slate-900 border group transition flex flex-col justify-between p-2 shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
+                slot.status === "failed"
+                  ? "border-rose-500/60"
+                  : isDropTarget
+                    ? "border-emerald-400 ring-2 ring-emerald-400/50"
+                    : "border-slate-800 hover:border-indigo-500/50"
+              } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
+                dragFrom === slot.frameIndex ? "opacity-50" : ""
+              }`}
+            >
+              {slot.imageUrl ? (
+                <img
+                  src={slot.imageUrl}
+                  alt={`Tile ${slot.frameIndex}`}
+                  draggable={false}
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              ) : slot.status === "failed" ? (
+                <div
+                  role="alert"
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-rose-950/60 text-rose-300 text-xs px-3 text-center"
+                >
+                  <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
+                  <span className="font-semibold">Slot {slot.frameIndex} failed</span>
+                  <span className="text-[10px] text-rose-200/80 line-clamp-3" title={slot.errorMessage}>
+                    {slot.errorMessage}
+                  </span>
+                </div>
+              ) : slot.status === "generating" ? (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 text-slate-400 text-xs">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
+                  <span>Slot {slot.frameIndex} Generating...</span>
+                </div>
+              ) : (
+                <div className="absolute inset-0 flex items-center justify-center text-slate-700 text-xs font-mono">
+                  Slot {slot.frameIndex} {slot.gridCoordinate}
+                </div>
+              )}
+
+              <div className="relative z-10 flex items-center justify-between gap-1 text-[10px] text-white">
+                <span className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono flex items-center gap-1">
+                  {editable && <GripVertical className="w-3 h-3 text-slate-400" />}
+                  #{slot.frameIndex} {slot.gridCoordinate}
+                </span>
+                <span className="flex items-center gap-1">
+                  {editable && (
+                    <select
+                      aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
+                      data-testid={`grid-move-${slot.frameIndex}`}
+                      value=""
+                      disabled={!canEdit}
+                      onChange={(event) => {
+                        const target = Number(event.target.value);
+                        if (Number.isInteger(target)) swapSlots(slot.frameIndex, target);
+                      }}
+                      className="rounded bg-black/70 border border-slate-700 text-[10px] text-slate-200 px-1 py-0.5 opacity-0 group-hover:opacity-100 focus:opacity-100 group-focus-within:opacity-100 transition"
+                    >
+                      <option value="">Move to…</option>
+                      {slots
+                        .filter((other) => other.frameIndex !== slot.frameIndex)
+                        .map((other) => (
+                          <option key={other.frameIndex} value={other.frameIndex}>
+                            Slot {other.frameIndex}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                  {slot.status === "completed" && (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
+                  )}
+                </span>
+              </div>
+
+              <div className="relative z-10 bg-black/70 backdrop-blur p-1 rounded text-[10px] text-slate-300 truncate opacity-90 group-hover:opacity-100 transition">
+                <div className="font-semibold text-white truncate">
+                  {slot.shotType || `Frame ${slot.frameIndex}`}
+                </div>
+                {slot.focalLengthMm && (
+                  <div className="text-slate-400 font-mono text-[9px]">
+                    {slot.focalLengthMm}mm • {slot.aperture || "f/2.8"}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {editable && history.length > 0 && (
+        <div className="space-y-2" data-testid="grid-history">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+            <History className="w-3.5 h-3.5 text-indigo-400" />
+            Version History ({history.length})
+          </h3>
+          <ul className="space-y-1 max-h-40 overflow-y-auto pr-1">
+            {history.map((entry) => (
+              <li
+                key={entry.id}
+                className="flex items-center justify-between gap-2 text-[11px] text-slate-300 bg-slate-950 border border-slate-800 rounded px-2 py-1"
+              >
+                <span className="truncate">
+                  {ACTION_LABELS[entry.actionType] ?? entry.actionType}
+                  <span className="text-slate-500 font-mono ml-2">
+                    {new Date(entry.createdAt).toLocaleTimeString()}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => restoreEntry(entry.id)}
+                  disabled={!canEdit}
+                  className="shrink-0 px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 flex items-center gap-1 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restore
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}

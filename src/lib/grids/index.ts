@@ -3,3 +3,8 @@ export * from "./grid-events";
 export * from "./image-source";
 export * from "./presets";
 export * from "./grid-generator";
+export * from "./coordinates";
+export * from "./contact-sheet";
+export * from "./grid-lock";
+export * from "./grid-history";
+export * from "./http";

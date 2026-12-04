@@ -18,13 +18,13 @@ import { AIProviderName } from "@/lib/ai/providers/types";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { getLutPreset, LUT_PRESET_NAMES, LutPresetName } from "@/lib/media/lut-presets";
 import { applyLutToImage, parseCubeLut, CubeLut } from "@/lib/media/cube-lut";
-import { generateContactSheet } from "@/lib/media/image-processor";
 import {
   ALL_FRAME_INDEXES,
   applyAssetPresenceToFrames,
   normalizeAssetPresence,
 } from "@/lib/assets/presence";
 import { AssetPresenceRule, MAX_ASSET_TOKENS_PER_GRID, isAssetCategory } from "@/lib/assets/types";
+import { stitchGridContactSheet } from "./contact-sheet";
 import { gridStreamManager } from "./grid-events";
 import { AssetLoadOptions, HostResolver, loadAssetBytes } from "./image-source";
 import { GridRequestError, resolveCustomPresetSlots } from "./presets";
@@ -455,32 +455,14 @@ export async function startGridTileGeneration(
     });
 
     const project = await getProjectById(grid.projectId);
-    const compositeBuffer = await generateContactSheet(sortedTileBuffers, {
-      columns: 3,
-      rows: 3,
-      format: "webp",
-      header: {
-        studioBrand: project?.studioBrand || "GRIDFORGE STUDIO V2",
-        projectTitle: project?.title || "Master Visual Grid",
-        aspectRatio: grid.aspectRatio,
-        gridId: grid.id,
-      },
-      tileAnnotations: sortedFrames.map((f) => ({
-        slot: f.frameIndex,
-        label: `Slot ${f.frameIndex}`,
-        shotType: f.shotType,
-        focalLength: `${f.focalLengthMm}mm`,
-        aperture: f.aperture,
-        cameraAngle: `${f.cameraAzimuthDeg}° / ${f.cameraElevationDeg}°`,
-      })),
+    const composite = await stitchGridContactSheet({
+      grid,
+      project,
+      framesInSlotOrder: sortedFrames,
+      tileBuffers: sortedTileBuffers,
     });
-
-    const compositeMeta = await sharp(compositeBuffer).metadata();
-    if (!compositeMeta.width || !compositeMeta.height) {
-      throw new Error("Stitched contact sheet has no readable dimensions");
-    }
     const compositeKey = `grids/${gridId}/composite.webp`;
-    const compositeUpload = await mediaStore.save(compositeKey, compositeBuffer, "image/webp");
+    const compositeUpload = await mediaStore.save(compositeKey, composite.buffer, "image/webp");
 
     await updateGridStatus(gridId, "completed", compositeUpload.url);
 
@@ -488,8 +470,8 @@ export async function startGridTileGeneration(
       type: "composite_ready",
       gridId,
       compositeGridUrl: compositeUpload.url,
-      width: compositeMeta.width,
-      height: compositeMeta.height,
+      width: composite.width,
+      height: composite.height,
     });
 
     gridStreamManager.publish(gridId, {

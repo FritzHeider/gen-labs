@@ -36,6 +36,9 @@ declare module "lucide-react" {
   export const Lock: LucideIcon;
   export const Plus: LucideIcon;
   export const Wand2: LucideIcon;
+  export const GripVertical: LucideIcon;
+  export const History: LucideIcon;
+  export const RotateCcw: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

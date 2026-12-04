@@ -1,4 +1,5 @@
 import { prisma } from "../prisma";
+import { DEFAULT_GRID_COORDINATES } from "../../grids/coordinates";
 
 export interface CreateFrameData {
   frameIndex: number;
@@ -47,12 +48,6 @@ export interface CreateGridInput {
   frames?: CreateFrameData[];
 }
 
-const DEFAULT_COORDINATES = [
-  "(0,0)", "(0,1)", "(0,2)",
-  "(1,0)", "(1,1)", "(1,2)",
-  "(2,0)", "(2,1)", "(2,2)",
-];
-
 export const gridWithRelationsInclude = {
   frames: {
     orderBy: { frameIndex: "asc" as const },
@@ -77,7 +72,7 @@ export const gridWithRelationsInclude = {
 function buildFrameCreateData(frames: CreateFrameData[], anchorSlot: number) {
   return frames.map((frame, idx) => ({
     frameIndex: frame.frameIndex ?? idx + 1,
-    gridCoordinate: frame.gridCoordinate ?? DEFAULT_COORDINATES[idx] ?? `(${Math.floor(idx / 3)},${idx % 3})`,
+    gridCoordinate: frame.gridCoordinate ?? DEFAULT_GRID_COORDINATES[idx] ?? `(${Math.floor(idx / 3)},${idx % 3})`,
     isAnchorReference: frame.isAnchorReference ?? (frame.frameIndex === anchorSlot),
     approvalStatus: frame.approvalStatus ?? "pending",
     shotType: frame.shotType,

@@ -1,34 +1,23 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   Sparkles,
-  Layers,
   Film,
   Camera,
   Play,
-  CheckCircle2,
   AlertCircle,
   Loader2,
   Download,
   Maximize2,
 } from "lucide-react";
 import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
-
-interface GridSlotState {
-  frameIndex: number;
-  gridCoordinate: string;
-  shotType?: string;
-  lensAndCamera?: string;
-  focalLengthMm?: number;
-  aperture?: string;
-  directorNote?: string;
-  imageUrl?: string;
-  status: "idle" | "generating" | "completed" | "failed";
-  errorMessage?: string;
-  latencyMs?: number;
-}
+import GridCanvas, {
+  GridFrameDto,
+  GridSlotState,
+  slotsFromFrames,
+} from "@/components/canvas/GridCanvas";
 
 interface CustomPresetOption {
   id: string;
@@ -362,6 +351,23 @@ export default function StudioHomePage() {
       handle("grid_completed", () => {
         setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
         finish();
+        // Load the stored frames: their ids are what reorder, undo/redo and restore work with
+        (async () => {
+          const gridRes = await fetch(`/api/grids/${gridId}`);
+          if (!gridRes.ok) {
+            throw new Error(await readApiError(gridRes, "Could not load the finished grid"));
+          }
+          const gridJson = await gridRes.json();
+          const frames: GridFrameDto[] = Array.isArray(gridJson.data?.frames) ? gridJson.data.frames : [];
+          if (frames.length === 9 && eventSourceRef.current === null) {
+            setSlots(slotsFromFrames(frames));
+            if (typeof gridJson.data.compositeGridUrl === "string") {
+              setCompositeUrl(gridJson.data.compositeGridUrl);
+            }
+          }
+        })().catch((err: unknown) => {
+          setErrorMessage(`Tile reordering is unavailable: ${describeError(err)}`);
+        });
       });
 
       handle("grid_failed", (event) => {
@@ -398,6 +404,20 @@ export default function StudioHomePage() {
       markUnfinishedSlotsIdle();
     }
   };
+
+  const handleLayoutChange = useCallback(
+    (layout: { slots: GridSlotState[]; compositeGridUrl: string }) => {
+      setSlots(layout.slots);
+      setCompositeUrl(layout.compositeGridUrl);
+    },
+    []
+  );
+
+  const gridEditable =
+    !isGenerating &&
+    activeGridId !== null &&
+    slots.length === 9 &&
+    slots.every((slot) => Boolean(slot.id) && Boolean(slot.imageUrl));
 
   const tileAspectCss =
     ASPECT_RATIOS.find((a) => a.id === gridAspectRatio)?.css ?? "16 / 9";
@@ -593,82 +613,14 @@ export default function StudioHomePage() {
         {/* Right Column: Progressive 3×3 Canvas & Contact Sheet */}
         <div className="lg:col-span-8 space-y-6">
           {/* 3×3 Grid Tiles Canvas */}
-          <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                <Layers className="w-4 h-4 text-indigo-400" />
-                Live 3×3 Ideation Grid
-              </h2>
-              {activeGridId && (
-                <span className="text-xs text-slate-500 font-mono">Grid #{activeGridId.slice(-8)}</span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-3 gap-3 bg-slate-950 p-3 rounded-lg border border-slate-800/80">
-              {slots.map((slot) => (
-                <div
-                  key={slot.frameIndex}
-                  style={{ aspectRatio: tileAspectCss }}
-                  className={`relative rounded-md overflow-hidden bg-slate-900 border group transition flex flex-col justify-between p-2 shadow-sm ${
-                    slot.status === "failed"
-                      ? "border-rose-500/60"
-                      : "border-slate-800 hover:border-indigo-500/50"
-                  }`}
-                >
-                  {/* Slot Image Render */}
-                  {slot.imageUrl ? (
-                    <img
-                      src={slot.imageUrl}
-                      alt={`Tile ${slot.frameIndex}`}
-                      className="absolute inset-0 w-full h-full object-cover"
-                    />
-                  ) : slot.status === "failed" ? (
-                    <div
-                      role="alert"
-                      className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-rose-950/60 text-rose-300 text-xs px-3 text-center"
-                    >
-                      <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
-                      <span className="font-semibold">Slot {slot.frameIndex} failed</span>
-                      <span className="text-[10px] text-rose-200/80 line-clamp-3" title={slot.errorMessage}>
-                        {slot.errorMessage}
-                      </span>
-                    </div>
-                  ) : slot.status === "generating" ? (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 text-slate-400 text-xs">
-                      <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-                      <span>Slot {slot.frameIndex} Generating...</span>
-                    </div>
-                  ) : (
-                    <div className="absolute inset-0 flex items-center justify-center text-slate-700 text-xs font-mono">
-                      Slot {slot.frameIndex} {slot.gridCoordinate}
-                    </div>
-                  )}
-
-                  {/* Slot Top Badges */}
-                  <div className="relative z-10 flex items-center justify-between text-[10px] text-white">
-                    <span className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono">
-                      #{slot.frameIndex} {slot.gridCoordinate}
-                    </span>
-                    {slot.status === "completed" && (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
-                    )}
-                  </div>
-
-                  {/* Slot Bottom Annotation Overlay */}
-                  <div className="relative z-10 bg-black/70 backdrop-blur p-1 rounded text-[10px] text-slate-300 truncate opacity-90 group-hover:opacity-100 transition">
-                    <div className="font-semibold text-white truncate">
-                      {slot.shotType || `Frame ${slot.frameIndex}`}
-                    </div>
-                    {slot.focalLengthMm && (
-                      <div className="text-slate-400 font-mono text-[9px]">
-                        {slot.focalLengthMm}mm • {slot.aperture || "f/2.8"}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <GridCanvas
+            gridId={activeGridId}
+            slots={slots}
+            tileAspectCss={tileAspectCss}
+            editable={gridEditable}
+            onLayoutChange={handleLayoutChange}
+            onError={setErrorMessage}
+          />
 
           {/* Stitched Master Contact Sheet */}
           {compositeUrl && (
