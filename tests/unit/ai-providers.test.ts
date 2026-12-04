@@ -7,6 +7,9 @@ import {
   ReplicateProviderAdapter,
   AIProviderRegistry,
   AIProviderFailoverError,
+  AIProviderAdapter,
+  AIProviderName,
+  GenerateImageResult,
   executeImageGeneration,
   executeTileUpscale,
   executeTileInpaint,
@@ -16,6 +19,7 @@ import {
   executeFoleyGeneration,
   resetCircuitBreaker,
 } from "@/lib/ai/providers";
+import { AIProviderEndpointError } from "@/lib/ai/errors";
 import { prisma } from "@/lib/db/prisma";
 import { createProject } from "@/lib/db/repositories/project-repository";
 
@@ -494,6 +498,147 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
       expect(providerStub().requests.map((r) => [r.provider, r.status, r.authorized])).toEqual(
         Array.from({ length: 7 }, () => ["fal", 200, true])
       );
+    });
+  });
+
+  // =========================================================================
+  // 6. Concurrent calls after an outage (fix:circuit-half-open-concurrency)
+  // =========================================================================
+  describe("Provider Registry: concurrent calls while a circuit is half-open", () => {
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    /** Adapter whose image call is decided by the test; every other operation is unused here. */
+    function scriptedAdapter(
+      name: AIProviderName,
+      behave: (callNumber: number) => Promise<void>
+    ): AIProviderAdapter & { calls: number; callsWhenFirstReturned: number | null } {
+      const unused = () => Promise.reject(new Error("not used in this test"));
+      const adapter = {
+        name,
+        calls: 0,
+        callsWhenFirstReturned: null as number | null,
+        isConfigured: () => true,
+        async generateImage(): Promise<GenerateImageResult> {
+          adapter.calls += 1;
+          const callNumber = adapter.calls;
+          try {
+            await behave(callNumber);
+          } finally {
+            if (callNumber === 1) adapter.callsWhenFirstReturned = adapter.calls;
+          }
+          return {
+            imageUrl: `data:image/png;base64,${name}${callNumber}`,
+            width: 64,
+            height: 64,
+            provider: name,
+            model: `${name}-test-model`,
+            latencyMs: 1,
+            estimatedUsd: 0,
+          };
+        },
+        upscaleTile: unused,
+        inpaintTile: unused,
+        estimateDepth: unused,
+        removeBackground: unused,
+        generateVideo: unused,
+        generateFoley: unused,
+      };
+      return adapter;
+    }
+
+    /** Registry with both circuits tripped and the cooldown over. */
+    async function registryAfterOutage(falAdapter: AIProviderAdapter, replicateAdapter: AIProviderAdapter) {
+      const registry = new AIProviderRegistry({
+        circuitBreakerConfig: { failureThreshold: 1, resetTimeoutMs: 20 },
+        falAdapter,
+        replicateAdapter,
+      });
+      registry.getCircuitBreaker().recordFailure("fal", new Error("outage"));
+      registry.getCircuitBreaker().recordFailure("replicate", new Error("outage"));
+      await sleep(30);
+      return registry;
+    }
+
+    const nineCalls = (registry: AIProviderRegistry) =>
+      Promise.allSettled(Array.from({ length: 9 }, (_, i) => registry.generateImage({ prompt: `tile ${i + 1}` })));
+
+    it("completes all nine calls on the primary once its single probe call succeeds", async () => {
+      const fal = scriptedAdapter("fal", () => sleep(25));
+      const replicate = scriptedAdapter("replicate", () => sleep(5));
+      const registry = await registryAfterOutage(fal, replicate);
+
+      const results = await nineCalls(registry);
+
+      expect(results.map((r) => r.status)).toEqual(Array.from({ length: 9 }, () => "fulfilled"));
+      expect(results.every((r) => r.status === "fulfilled" && r.value.provider === "fal")).toBe(true);
+      // Only the probe had reached Fal when it answered; the other eight waited for it
+      expect(fal.callsWhenFirstReturned).toBe(1);
+      expect(fal.calls).toBe(9);
+      expect(replicate.calls).toBe(0);
+      expect(registry.getCircuitBreaker().getState("fal")).toBe("closed");
+    });
+
+    it("moves all nine calls to the fallback when the primary's probe fails", async () => {
+      const fal = scriptedAdapter("fal", async () => {
+        await sleep(15);
+        throw new Error("fal still down");
+      });
+      const replicate = scriptedAdapter("replicate", () => sleep(15));
+      const registry = await registryAfterOutage(fal, replicate);
+
+      const results = await nineCalls(registry);
+
+      expect(results.every((r) => r.status === "fulfilled" && r.value.provider === "replicate")).toBe(true);
+      expect(fal.calls).toBe(1);
+      expect(replicate.callsWhenFirstReturned).toBe(1);
+      expect(replicate.calls).toBe(9);
+      // Reopened by the failed probe (reads "half-open" again once the 20 ms test cooldown is over)
+      expect(registry.getCircuitBreaker().getStats("fal").state).not.toBe("closed");
+      expect(registry.getCircuitBreaker().getStats("fal").failureCount).toBe(2);
+      expect(registry.getCircuitBreaker().getState("replicate")).toBe("closed");
+    });
+
+    it("fails all nine calls with the failover error when both probes fail, calling each provider once", async () => {
+      const fal = scriptedAdapter("fal", async () => {
+        await sleep(10);
+        throw new Error("fal still down");
+      });
+      const replicate = scriptedAdapter("replicate", async () => {
+        await sleep(10);
+        throw new Error("replicate still down");
+      });
+      const registry = await registryAfterOutage(fal, replicate);
+
+      const results = await nineCalls(registry);
+
+      expect(results.every((r) => r.status === "rejected" && r.reason instanceof AIProviderFailoverError)).toBe(true);
+      expect(fal.calls).toBe(1);
+      expect(replicate.calls).toBe(1);
+      const messages = results.map((r) => (r.status === "rejected" ? String(r.reason.message) : ""));
+      // Each provider error is reported by the one call that made the probe; the rest were skipped
+      expect(messages.filter((m) => m.includes("fal still down"))).toHaveLength(1);
+      expect(messages.filter((m) => m.includes("replicate still down"))).toHaveLength(1);
+      expect(messages.filter((m) => m.includes("[fal: circuit open], [replicate: circuit open]"))).toHaveLength(7);
+      expect(registry.getCircuitBreaker().getStats("fal").state).not.toBe("closed");
+      expect(registry.getCircuitBreaker().getStats("replicate").state).not.toBe("closed");
+    });
+
+    it("does not leave the circuit stuck when the probe call ends on a configuration error", async () => {
+      const fal = scriptedAdapter("fal", async (callNumber) => {
+        if (callNumber === 1) throw new AIProviderEndpointError("FAL_BASE_URL", "not a URL");
+      });
+      const replicate = scriptedAdapter("replicate", () => sleep(1));
+      const registry = await registryAfterOutage(fal, replicate);
+
+      await expect(registry.generateImage({ prompt: "probe" })).rejects.toBeInstanceOf(AIProviderEndpointError);
+      expect(registry.getCircuitBreaker().getState("fal")).toBe("half-open");
+
+      // The next call is admitted as the new probe instead of being refused until a restart
+      const next = await registry.generateImage({ prompt: "after" });
+      expect(next.provider).toBe("fal");
+      expect(fal.calls).toBe(2);
+      expect(replicate.calls).toBe(0);
+      expect(registry.getCircuitBreaker().getState("fal")).toBe("closed");
     });
   });
 });

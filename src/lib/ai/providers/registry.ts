@@ -101,8 +101,10 @@ export class AIProviderRegistry {
     for (const adapter of candidateAdapters) {
       const providerName = adapter.name;
 
-      // Check circuit breaker status
-      if (!this.circuitBreaker.canExecute(providerName)) {
+      // Ask the circuit breaker. While another call is the trial call of a half-open circuit
+      // this waits for its outcome instead of being refused.
+      const permit = await this.circuitBreaker.acquire(providerName);
+      if (!permit) {
         errors.push({
           provider: providerName,
           error: new CircuitBreakerOpenError(providerName),
@@ -113,10 +115,41 @@ export class AIProviderRegistry {
 
       const attemptStart = performance.now();
       try {
-        const result = await run(adapter);
-        const latencyMs = result.latencyMs || Math.round(performance.now() - attemptStart);
+        let result: TRes;
+        try {
+          result = await run(adapter);
+        } catch (err) {
+          // A broken base URL setting is our own misconfiguration: it says nothing about the
+          // provider's health, so it does not touch the circuit breaker or the usage log.
+          if (err instanceof AIProviderEndpointError) {
+            permit.release();
+            throw err;
+          }
+          const latencyMs = Math.round(performance.now() - attemptStart);
+          permit.failure(err);
 
-        this.circuitBreaker.recordSuccess(providerName);
+          try {
+            await logProviderUsage({
+              projectId: options.projectId,
+              operation,
+              provider: providerName,
+              latencyMs,
+              estimatedUsd: 0,
+              success: false,
+            });
+          } catch {
+            // Ignore telemetry DB errors on failed provider
+          }
+
+          errors.push({
+            provider: providerName,
+            error: err instanceof Error ? err : new Error(String(err)),
+          });
+          continue;
+        }
+
+        const latencyMs = result.latencyMs || Math.round(performance.now() - attemptStart);
+        permit.success();
 
         try {
           await logProviderUsage({
@@ -132,30 +165,10 @@ export class AIProviderRegistry {
         }
 
         return result;
-      } catch (err) {
-        // A broken base URL setting is our own misconfiguration: it says nothing about the
-        // provider's health, so it does not touch the circuit breaker or the usage log.
-        if (err instanceof AIProviderEndpointError) throw err;
-        const latencyMs = Math.round(performance.now() - attemptStart);
-        this.circuitBreaker.recordFailure(providerName, err);
-
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: providerName,
-            latencyMs,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Ignore telemetry DB errors on failed provider
-        }
-
-        errors.push({
-          provider: providerName,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
+      } finally {
+        // Whatever path left the attempt, the permit is given back (a no-op once reported), so
+        // a trial call can never leave the circuit half-open with its slot taken.
+        permit.release();
       }
     }
 

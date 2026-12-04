@@ -819,6 +819,121 @@ describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
     });
   });
 
+  describe("First grid after a provider outage (fix:circuit-half-open-concurrency)", () => {
+    const COOLDOWN_PLUS_ONE_S = 31_000;
+
+    /** Runs one grid while both image providers answer 500, which opens both circuits. */
+    async function runGridDuringOutage() {
+      providerStub().fail({ provider: "fal", status: 500, times: Infinity });
+      providerStub().fail({ provider: "replicate", status: 500, times: Infinity });
+      const grid = await createPlannedGrid(testProjectId);
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(outcome.status).toBe("failed");
+      expect(gridStreamManager.getHistory(grid.id).at(-1)).toMatchObject({ type: "grid_failed" });
+      expect(aiRegistry.getCircuitBreaker().getStats("fal").state).toBe("open");
+      expect(aiRegistry.getCircuitBreaker().getStats("replicate").state).toBe("open");
+    }
+
+    /** Moves the wall clock past the circuit cooldown without sleeping; timers and I/O stay real. */
+    function passCooldown() {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + COOLDOWN_PLUS_ONE_S);
+      expect(aiRegistry.getCircuitBreaker().getState("fal")).toBe("half-open");
+      expect(aiRegistry.getCircuitBreaker().getState("replicate")).toBe("half-open");
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("completes all 9 tiles once the providers are back: one trial call, then the other eight", async () => {
+      await runGridDuringOutage();
+      passCooldown();
+      providerStub().reset();
+
+      const grid = await createPlannedGrid(testProjectId);
+      const outcome = await startGridTileGeneration(grid.id);
+
+      expect(outcome.status).toBe("completed");
+      const events = gridStreamManager.getHistory(grid.id);
+      expect(events.filter((e) => e.type === "tile_completed")).toHaveLength(9);
+      expect(events.filter((e) => e.type === "tile_failed")).toHaveLength(0);
+      expect(events.at(-1)).toMatchObject({ type: "grid_completed" });
+
+      const imageCalls = providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+      expect(imageCalls.map((r) => [r.provider, r.status])).toEqual(Array.from({ length: 9 }, () => ["fal", 200]));
+      // The trial call had its answer before any of the other eight was sent
+      const [probe, ...rest] = imageCalls;
+      expect(probe.finishedAtMs).not.toBeNull();
+      expect(Math.min(...rest.map((r) => r.receivedAtMs))).toBeGreaterThanOrEqual(probe.finishedAtMs!);
+      expect(aiRegistry.getCircuitBreaker().getState("fal")).toBe("closed");
+
+      const dbGrid = await getGridById(grid.id);
+      expect(dbGrid?.status).toBe("completed");
+      expect(dbGrid?.frames.filter((f) => f.imageUrl.length > 0)).toHaveLength(9);
+    });
+
+    it("holds the eight other tiles while a slow trial call is in flight instead of failing them", async () => {
+      await runGridDuringOutage();
+      passCooldown();
+      providerStub().reset();
+      providerStub().delay({ provider: "fal", ms: 300 });
+
+      const grid = await createPlannedGrid(testProjectId);
+      const outcome = await startGridTileGeneration(grid.id);
+
+      expect(outcome.status).toBe("completed");
+      const imageCalls = providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+      expect(imageCalls.map((r) => [r.provider, r.status])).toEqual(Array.from({ length: 9 }, () => ["fal", 200]));
+      expect(imageCalls[0].finishedAtMs! - imageCalls[0].receivedAtMs).toBeGreaterThanOrEqual(290);
+      expect(imageCalls[1].receivedAtMs).toBeGreaterThanOrEqual(imageCalls[0].finishedAtMs!);
+    });
+
+    it("completes on the fallback when only the primary is still down after the cooldown", async () => {
+      await runGridDuringOutage();
+      passCooldown();
+      providerStub().reset();
+      providerStub().fail({ provider: "fal", status: 500, times: Infinity });
+
+      const grid = await createPlannedGrid(testProjectId);
+      const outcome = await startGridTileGeneration(grid.id);
+
+      expect(outcome.status).toBe("completed");
+      const imageCalls = providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+      expect(imageCalls.filter((r) => r.provider === "fal").map((r) => r.status)).toEqual([500]);
+      expect(imageCalls.filter((r) => r.provider === "replicate").map((r) => r.status)).toEqual(
+        Array.from({ length: 9 }, () => 201)
+      );
+      expect(aiRegistry.getCircuitBreaker().getStats("fal").state).toBe("open");
+      expect(aiRegistry.getCircuitBreaker().getState("replicate")).toBe("closed");
+    });
+
+    it("fails the grid after one call per provider when the outage outlasts the cooldown", async () => {
+      await runGridDuringOutage();
+      passCooldown();
+      providerStub().requests.length = 0;
+
+      const grid = await createPlannedGrid(testProjectId);
+      const started = performance.now();
+      const outcome = await startGridTileGeneration(grid.id);
+      expect(performance.now() - started).toBeLessThan(10_000);
+
+      expect(outcome.status).toBe("failed");
+      expect(outcome.failedFrameIndexes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      const events = gridStreamManager.getHistory(grid.id);
+      expect(events.filter((e) => e.type === "tile_failed")).toHaveLength(9);
+      expect(events.at(-1)).toMatchObject({ type: "grid_failed" });
+
+      const imageCalls = providerStub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate");
+      expect(imageCalls.map((r) => [r.provider, r.status]).sort()).toEqual([
+        ["fal", 500],
+        ["replicate", 500],
+      ]);
+      expect(aiRegistry.getCircuitBreaker().getStats("fal").state).toBe("open");
+      expect(aiRegistry.getCircuitBreaker().getStats("replicate").state).toBe("open");
+    });
+  });
+
   describe("Remote asset loading guard", () => {
     it("classifies private, loopback and link-local addresses", () => {
       for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "::ffff:7f00:1"]) {

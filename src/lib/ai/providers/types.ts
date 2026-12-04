@@ -15,6 +15,8 @@ export interface CircuitBreakerConfig {
   failureThreshold?: number;
   resetTimeoutMs?: number;
   halfOpenMaxAttempts?: number;
+  /** Longest time a call waits for a half-open trial call to report back before it is skipped. */
+  probeWaitTimeoutMs?: number;
 }
 
 export interface CircuitBreakerStats {

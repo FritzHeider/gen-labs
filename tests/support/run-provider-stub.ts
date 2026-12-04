@@ -8,7 +8,8 @@ import { startProviderStub } from "./provider-stub-server";
  * It prints the environment variables that point the app at it. Control endpoints:
  *   GET  /__stub/requests   requests received so far
  *   POST /__stub/fail       { provider, bodyIncludes?, status?, times? | "all" }
- *   POST /__stub/reset      forget requests and failure rules
+ *   POST /__stub/delay      { provider, ms, times? }   hold upcoming requests before answering
+ *   POST /__stub/reset      forget requests, failure and delay rules
  */
 async function main(): Promise<void> {
   const args = process.argv.slice(2);

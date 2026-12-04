@@ -31,6 +31,9 @@ export interface StubRequestRecord {
   authorized: boolean;
   status: number;
   body: unknown;
+  /** When the request arrived and when its response was complete, in ms on the stub's own monotonic clock. */
+  receivedAtMs: number;
+  finishedAtMs: number | null;
 }
 
 export interface StubFailureRule {
@@ -40,6 +43,14 @@ export interface StubFailureRule {
   /** HTTP status of the forced failure. Default 500. */
   status?: number;
   /** How many matching requests fail. Default 1; `Infinity` (or `"all"` over HTTP) for every one. */
+  times?: number;
+}
+
+export interface StubDelayRule {
+  provider: StubProvider;
+  /** How long matching requests are held before they are answered (or failed). */
+  ms: number;
+  /** How many matching requests are held. Default 1. */
   times?: number;
 }
 
@@ -56,7 +67,9 @@ export interface ProviderStub {
   requests: StubRequestRecord[];
   /** Makes upcoming matching provider requests fail. */
   fail(rule: StubFailureRule): void;
-  /** Forgets recorded requests and pending failure rules. */
+  /** Holds upcoming requests to a provider for a while before answering them. */
+  delay(rule: StubDelayRule): void;
+  /** Forgets recorded requests and pending failure and delay rules. */
   reset(): void;
   /** Environment variables that point the app at this stub. */
   env(): Record<string, string>;
@@ -349,6 +362,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
   const apiKey = options?.apiKey ?? STUB_API_KEY;
   const requests: StubRequestRecord[] = [];
   let failures: PendingFailure[] = [];
+  let delays: Array<StubDelayRule & { remaining: number }> = [];
   const predictions = new Map<string, Record<string, unknown>>();
 
   function takeFailure(provider: StubProvider, rawBody: string): PendingFailure | null {
@@ -362,6 +376,10 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
 
   function addFailure(rule: StubFailureRule): void {
     failures.push({ ...rule, remaining: rule.times ?? 1 });
+  }
+
+  function addDelay(rule: StubDelayRule): void {
+    delays.push({ ...rule, remaining: rule.times ?? 1 });
   }
 
   function isAuthorized(provider: StubProvider, req: IncomingMessage): boolean {
@@ -400,6 +418,15 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       if (method === "POST" && pathname === "/__stub/reset") {
         requests.length = 0;
         failures = [];
+        delays = [];
+        return send(res, 200, { ok: true });
+      }
+      if (method === "POST" && pathname === "/__stub/delay") {
+        const provider = str(body.provider);
+        if (!["openai", "anthropic", "fal", "replicate"].includes(provider)) {
+          throw new StubHttpError(400, "provider stub: 'provider' must be openai, anthropic, fal or replicate");
+        }
+        addDelay({ provider: provider as StubProvider, ms: num(body.ms, 1000), times: num(body.times, 1) });
         return send(res, 200, { ok: true });
       }
       if (method === "POST" && pathname === "/__stub/fail") {
@@ -428,6 +455,12 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       throw new StubHttpError(401, "provider stub: missing or wrong API key");
     }
     const rest = pathname.slice(provider.length + 1);
+
+    const held = delays.find((rule) => rule.provider === provider && rule.remaining > 0);
+    if (held) {
+      held.remaining -= 1;
+      await new Promise((resolve) => setTimeout(resolve, held.ms));
+    }
 
     const forced = takeFailure(provider, rawBody);
     if (forced) {
@@ -510,10 +543,13 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       authorized: false,
       status: 0,
       body: null,
+      receivedAtMs: performance.now(),
+      finishedAtMs: null,
     };
     requests.push(record);
     res.on("finish", () => {
       record.status = res.statusCode;
+      record.finishedAtMs = performance.now();
     });
     handle(req, res, record).catch((error: unknown) => {
       const status = error instanceof StubHttpError ? error.status : 500;
@@ -538,9 +574,11 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     port,
     requests,
     fail: addFailure,
+    delay: addDelay,
     reset() {
       requests.length = 0;
       failures = [];
+      delays = [];
     },
     env() {
       return {
