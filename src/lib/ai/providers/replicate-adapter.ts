@@ -70,6 +70,10 @@ interface ReplicatePredictionResponse {
   };
 }
 
+/** Depth Anything V2 on Replicate, pinned to the version current on 2026-12-05. */
+export const REPLICATE_DEPTH_MODEL =
+  "chenxwh/depth-anything-v2:b239ea33cff32bb7abb5db39ffe9a09c14cbc2894331d1ef66fe096eed88ebd4";
+
 export class ReplicateProviderAdapter implements AIProviderAdapter {
   public readonly name: AIProviderName = "replicate";
   private readonly defaultFetchFn: typeof fetch;
@@ -112,7 +116,14 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
 
     try {
       return await withProviderDeadline("replicate", operation, async (signal, timeoutMs) => {
-        const endpoint = `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
+        // "owner/name:version" names one version of a community model: those are created through
+        // /predictions with the version id. A bare "owner/name" is an official model, which has
+        // its own /models/{owner}/{name}/predictions endpoint.
+        const versionAt = model.indexOf(":");
+        const version = versionAt > 0 ? model.slice(versionAt + 1) : null;
+        const endpoint = version
+          ? `${getProviderBaseUrl("replicate")}/predictions`
+          : `${getProviderBaseUrl("replicate")}/models/${model}/predictions`;
         // Ask the API to hold the create request until the prediction is done, ending early
         // enough that an unfinished prediction is known (and can be cancelled) before the deadline.
         const waitSeconds = replicateCreateWaitSeconds(timeoutMs);
@@ -124,7 +135,7 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
             "Content-Type": "application/json",
             Prefer: `wait=${waitSeconds}`,
           },
-          body: JSON.stringify({ input }),
+          body: JSON.stringify(version ? { version, input } : { input }),
           signal,
         });
 
@@ -326,20 +337,29 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Depth Map Estimation (depth_map) — default: cjwbw/depth-anything
+  // 4. Depth Map Estimation (depth_map) — default: chenxwh/depth-anything-v2 (a community model,
+  //    so it is named with its version id; input `image`, output `{ color_depth, grey_depth }`.
+  //    Model page read 2026-12-05; the pinned version will age.)
   // ---------------------------------------------------------------------------
   public async estimateDepth(options: EstimateDepthOptions): Promise<EstimateDepthResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "cjwbw/depth-anything";
+    const model = options.model ?? REPLICATE_DEPTH_MODEL;
 
     const input = {
       image: options.imageUrl,
     };
 
     const prediction = await this.runPrediction("depth_map", model, input, fetchFn, apiKey);
-    const depthMapUrl = this.extractSingleUrl(prediction.output);
+    // Depth Anything V2 answers with two pictures; the grey one is the depth map. Models that
+    // answer with a single picture are read as before.
+    const output: unknown = prediction.output;
+    const greyDepth =
+      output && typeof output === "object" && !Array.isArray(output)
+        ? (output as { grey_depth?: unknown }).grey_depth
+        : undefined;
+    const depthMapUrl = this.extractSingleUrl(greyDepth ?? output);
 
     const latencyMs = Math.round(performance.now() - startTime);
     const estimatedUsd = 0.005;
@@ -354,13 +374,14 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Background Removal (remove_bg) — default: lucataco/remove-bg
+  // 5. Background Removal (remove_bg) — default: bria/remove-background (official model; input
+  //    `image`, output one URL. Model page read 2026-12-05.)
   // ---------------------------------------------------------------------------
   public async removeBackground(options: RemoveBackgroundOptions): Promise<RemoveBackgroundResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "lucataco/remove-bg";
+    const model = options.model ?? "bria/remove-background";
 
     const input = {
       image: options.imageUrl,

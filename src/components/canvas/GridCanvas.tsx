@@ -25,6 +25,7 @@ import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 import UpscalePanel from "./UpscalePanel";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
+import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
@@ -196,6 +197,10 @@ export default function GridCanvas({
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
+  /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
+  const [derivedByFrame, setDerivedByFrame] = useState<
+    Record<string, { depthMapUrl: string | null; cutoutImageUrl: string | null }>
+  >({});
   /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
   const [showingBefore, setShowingBefore] = useState<string[]>([]);
   const busyRef = useRef(false);
@@ -230,12 +235,24 @@ export default function GridCanvas({
       const frames: unknown = json?.data?.frames;
       if (useGridHistoryStore.getState().gridId !== forGridId || !Array.isArray(frames)) return;
       const next: Record<string, UpscaleRowLike[]> = {};
-      for (const frame of frames as Array<{ id?: unknown; upscales?: unknown }>) {
-        if (typeof frame.id === "string" && Array.isArray(frame.upscales)) {
+      const nextDerived: Record<string, { depthMapUrl: string | null; cutoutImageUrl: string | null }> = {};
+      for (const frame of frames as Array<{
+        id?: unknown;
+        upscales?: unknown;
+        depthMapUrl?: unknown;
+        cutoutImageUrl?: unknown;
+      }>) {
+        if (typeof frame.id !== "string") continue;
+        if (Array.isArray(frame.upscales)) {
           next[frame.id] = frame.upscales as UpscaleRowLike[];
         }
+        nextDerived[frame.id] = {
+          depthMapUrl: typeof frame.depthMapUrl === "string" ? frame.depthMapUrl : null,
+          cutoutImageUrl: typeof frame.cutoutImageUrl === "string" ? frame.cutoutImageUrl : null,
+        };
       }
       setUpscalesByFrame(next);
+      setDerivedByFrame(nextDerived);
     } catch {
       // Network failure: keep the badges as they are
     }
@@ -255,6 +272,7 @@ export default function GridCanvas({
     setBranchError(null);
     setUpscaleFrameId(null);
     setUpscalesByFrame({});
+    setDerivedByFrame({});
     setShowingBefore([]);
   }, [gridId]);
 
@@ -307,9 +325,11 @@ export default function GridCanvas({
         busyRef.current = false;
         setBusy(false);
         void loadHistory(gridId);
+        // A restore can bring back a picture whose depth map / cutout are stored
+        void loadUpscales(gridId);
       }
     },
-    [gridId, loadHistory, onError]
+    [gridId, loadHistory, loadUpscales, onError]
   );
 
   const swapSlots = useCallback(
@@ -597,6 +617,8 @@ export default function GridCanvas({
           const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
           const bestUpscale =
             slot.id && slot.imageUrl ? pickBestUpscale(upscalesByFrame[slot.id] ?? [], slot.imageUrl) : null;
+          // Only for the picture the tile shows now: a regenerated tile loses the badge at once
+          const derivedBadge = slot.id ? derivedBadgeLabel(slot, derivedByFrame[slot.id]) : null;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -815,6 +837,21 @@ export default function GridCanvas({
                       className="px-1 py-0.5 rounded bg-sky-600/90 border border-sky-300 font-mono font-semibold"
                     >
                       {bestUpscale.resolutionTier}
+                    </span>
+                  )}
+                  {derivedBadge && (
+                    <span
+                      title={
+                        derivedBadge === "D+C"
+                          ? "A depth map and a cutout of this tile exist"
+                          : derivedBadge === "D"
+                            ? "A depth map of this tile exists"
+                            : "A cutout of this tile exists"
+                      }
+                      data-testid={`grid-derived-badge-${slot.frameIndex}`}
+                      className="px-1 py-0.5 rounded bg-violet-600/90 border border-violet-300 font-mono font-semibold"
+                    >
+                      {derivedBadge}
                     </span>
                   )}
                   {slot.status === "completed" && (

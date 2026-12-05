@@ -5,7 +5,14 @@ import { getGridById } from "@/lib/db/repositories/grid-repository";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { gridStreamManager } from "./grid-events";
 import { GridRequestError } from "./presets";
-import { exportFileName, isUpscaleStale, isUpscaleTier, pickBestUpscale } from "./upscale-plan";
+import { DerivedOutput, derivedFileName, isCurrentDerivedUrl } from "./derived-plan";
+import {
+  exportFileName,
+  isUpscaleStale,
+  isUpscaleTier,
+  pickBestUpscale,
+  slugifyShotType,
+} from "./upscale-plan";
 
 export const ZIP_INCLUDE_MODES = ["best", "tiles", "upscales"] as const;
 export type ZipIncludeMode = (typeof ZIP_INCLUDE_MODES)[number];
@@ -19,8 +26,9 @@ export interface GridZipManifestFile {
   name: string;
   slot: number;
   frameId: string;
-  source: "tile" | "upscale";
-  /** "1K" | "2K" | "4K" for an upscale, null for a tile. */
+  /** "depth" is the tile's 16-bit depth map, "cutout" its transparent subject cutout. */
+  source: "tile" | "upscale" | "depth" | "cutout";
+  /** "1K" | "2K" | "4K" for an upscale, null otherwise. */
   resolutionTier: string | null;
   format: string;
   width: number;
@@ -76,7 +84,7 @@ function storageKeyOf(url: string, mediaStore: MediaStore): string | null {
       return null;
     }
   }
-  const at = clean.search(/\/(grids|upscales)\//);
+  const at = clean.search(/\/(grids|upscales|derived)\//);
   if (at < 0) return null;
   const key = clean.slice(at + 1);
   return mediaStore.getUrl(key) === clean ? key : null;
@@ -162,12 +170,32 @@ export function planGridZip(grid: GridRecord, include: ZipIncludeMode, mediaStor
       );
     };
 
+    // The depth map / cutout of the picture the tile shows now, when one is stored
+    const addDerived = (output: DerivedOutput, url: string | null) => {
+      if (!isCurrentDerivedUrl(url, frame.id, frame.imageUrl, output)) return;
+      add(
+        {
+          ...common,
+          source: output,
+          resolutionTier: null,
+          format: "png",
+          width: frame.width,
+          height: frame.height,
+          faceEnhance: false,
+        },
+        url,
+        derivedFileName(frame.frameIndex, slugifyShotType(frame.shotType), output)
+      );
+    };
+
     if (include === "tiles") {
       addTile();
     } else if (include === "best") {
       const best = pickBestUpscale(frame.upscales, frame.imageUrl);
       if (best) addUpscale(best);
       else addTile();
+      addDerived("depth", frame.depthMapUrl);
+      addDerived("cutout", frame.cutoutImageUrl);
     } else {
       [...frame.upscales]
         .filter((row) => !isUpscaleStale(row.upscaleConfigJson, frame.imageUrl))
@@ -224,7 +252,8 @@ function appendEntry(archive: ZipArchive, data: Buffer, name: string): Promise<v
 }
 
 /**
- * Opens a ZIP of a grid's pictures (task 5.1): the chosen picture files, the contact sheet when
+ * Opens a ZIP of a grid's pictures (task 5.1): the chosen picture files (mode `best` adds each
+ * tile's current depth map and cutout, task 5.2), the contact sheet when
  * the grid has one, and `manifest.json`. Entries are stored without compression (the pictures are
  * compressed already) and read from storage one at a time while the stream is consumed, so nine 4K
  * files are never in memory together.

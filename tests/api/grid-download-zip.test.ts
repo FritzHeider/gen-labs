@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
+import { POST as depthCutoutRoute } from "@/app/api/frames/[frameId]/depth-and-cutout/route";
 import { POST as upscaleRoute } from "@/app/api/frames/[frameId]/upscale/route";
 import { GET as zipRoute } from "@/app/api/grids/[gridId]/download-zip/route";
 import { POST as regenerateRoute } from "@/app/api/grids/[gridId]/frames/[frameIndex]/regenerate/route";
@@ -51,8 +52,77 @@ describe("Grid ZIP download API (task 5.1)", { timeout: 120000 }, () => {
     await removeGridMedia(grids.map((grid) => grid.id));
     for (const frameId of frameIds) {
       await fs.promises.rm(path.join(MEDIA_ROOT, "upscales", frameId), { recursive: true, force: true });
+      await fs.promises.rm(path.join(MEDIA_ROOT, "derived", frameId), { recursive: true, force: true });
     }
     await prisma.project.deleteMany({ where: { id: projectId } });
+  });
+
+  it("adds the current depth map and cutout of a tile to the best archive, and to no other mode", async () => {
+    const grid = await makeGrid();
+    const [f1, f2] = grid.frames;
+    const extract = async (frameId: string, body?: unknown) => {
+      const res = await depthCutoutRoute(post(`http://localhost:3000/api/frames/${frameId}/depth-and-cutout`, body), {
+        params: Promise.resolve({ frameId }),
+      });
+      const json = await res.json();
+      expect(res.status, JSON.stringify(json)).toBe(201);
+      return json as { depth: { url: string } | null; cutout: { url: string } | null };
+    };
+    const both = await extract(f1.id);
+    const depthOnly = await extract(f2.id, { outputs: ["depth"] });
+    stub().requests.length = 0;
+
+    const res = await zip(grid.id, "?include=best");
+    expect(res.status).toBe(200);
+    const entries = readZip(Buffer.from(await res.arrayBuffer()));
+    expect(entries.map((entry) => entry.name).slice(0, 6)).toEqual([
+      "01_establishing-wide-shot_tile.webp",
+      "01_establishing-wide-shot_depth.png",
+      "01_establishing-wide-shot_cutout.png",
+      "02_medium-hero-shot_tile.webp",
+      "02_medium-hero-shot_depth.png",
+      "03_dynamic-low-angle-shot_tile.webp",
+    ]);
+    expect(entries).toHaveLength(9 + 3 + 2);
+    const byName = new Map(entries.map((entry) => [entry.name, entry.data]));
+    expect(byName.get("01_establishing-wide-shot_depth.png")!.equals(await readMedia(both.depth!.url))).toBe(true);
+    expect(byName.get("01_establishing-wide-shot_cutout.png")!.equals(await readMedia(both.cutout!.url))).toBe(true);
+    expect(byName.get("02_medium-hero-shot_depth.png")!.equals(await readMedia(depthOnly.depth!.url))).toBe(true);
+    const depthMeta = await sharp(byName.get("01_establishing-wide-shot_depth.png")!).metadata();
+    expect([depthMeta.format, depthMeta.channels, depthMeta.depth]).toEqual(["png", 1, "ushort"]);
+
+    const manifest = JSON.parse(byName.get("manifest.json")!.toString("utf8"));
+    expect(
+      manifest.files
+        .filter((file: { slot: number }) => file.slot <= 2)
+        .map((file: { name: string; source: string; format: string }) => [file.name, file.source, file.format])
+    ).toEqual([
+      ["01_establishing-wide-shot_tile.webp", "tile", "webp"],
+      ["01_establishing-wide-shot_depth.png", "depth", "png"],
+      ["01_establishing-wide-shot_cutout.png", "cutout", "png"],
+      ["02_medium-hero-shot_tile.webp", "tile", "webp"],
+      ["02_medium-hero-shot_depth.png", "depth", "png"],
+    ]);
+
+    const tiles = readZip(Buffer.from(await (await zip(grid.id, "?include=tiles")).arrayBuffer()));
+    expect(tiles.some((entry) => /_(depth|cutout)\.png$/.test(entry.name))).toBe(false);
+
+    // A regenerated tile no longer has them
+    const regen = await regenerateRoute(post(`http://localhost:3000/api/grids/${grid.id}/frames/1/regenerate`, { seed: 5 }), {
+      params: Promise.resolve({ gridId: grid.id, frameIndex: "1" }),
+    });
+    expect(regen.status).toBe(200);
+    const after = readZip(Buffer.from(await (await zip(grid.id)).arrayBuffer()));
+    expect(after.map((entry) => entry.name).filter((name) => /_(depth|cutout)\.png$/.test(name))).toEqual([
+      "02_medium-hero-shot_depth.png",
+    ]);
+
+    // A depth file that vanished from storage is an error answer, not a cut-off archive
+    await fs.promises.rm(fileOf(depthOnly.depth!.url));
+    const broken = await zip(grid.id);
+    expect(broken.status).toBe(500);
+    expect(typeof (await broken.json()).error).toBe("string");
+    expect(stub().requests.filter((r) => r.provider === "fal" || r.provider === "replicate")).toHaveLength(1);
   });
 
   it("packs the best picture of every slot, the contact sheet and a manifest; other modes pick other files", async () => {

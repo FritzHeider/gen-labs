@@ -10,6 +10,7 @@ import {
 import { AIProviderEndpointError, AIProviderNotConfiguredError } from "@/lib/ai/errors";
 import { assertImageProviderConfigured, executeBackgroundRemoval } from "@/lib/ai/providers/registry";
 import { AIProviderName } from "@/lib/ai/providers/types";
+import { normalizeCutoutPng } from "@/lib/media/derived-images";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import {
   AssetLoadOptions,
@@ -206,19 +207,7 @@ export async function removeAssetBackground(
   let cutoutPng: Buffer;
   try {
     const resultBytes = await loadAssetBytes(result.cutoutImageUrl, loadOptions({ ...options, mediaStore }));
-    const metadata = await sharp(resultBytes).metadata();
-    if (!metadata.width || !metadata.height) {
-      throw new Error("the result has no pixel dimensions");
-    }
-    if (!metadata.hasAlpha) {
-      throw new Error("the result has no alpha channel");
-    }
-    const stats = await sharp(resultBytes).stats();
-    const alpha = stats.channels[stats.channels.length - 1];
-    if (alpha.min >= 255) {
-      throw new Error("the result has no transparent pixels");
-    }
-    cutoutPng = await sharp(resultBytes).png().toBuffer();
+    cutoutPng = (await normalizeCutoutPng(resultBytes)).png;
   } catch (error: unknown) {
     throw new AssetRequestError(
       502,

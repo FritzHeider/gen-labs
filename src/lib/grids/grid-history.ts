@@ -6,6 +6,7 @@ import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { AssetPresenceRule } from "@/lib/assets/types";
 import { stitchGridContactSheet } from "./contact-sheet";
 import { DEFAULT_GRID_COORDINATES } from "./coordinates";
+import { resolveDerivedColumns } from "./derived-plan";
 import { gridStreamManager } from "./grid-events";
 import { withGridLock } from "./grid-lock";
 import { AssetLoadOptions, HostResolver, loadAssetBytes } from "./image-source";
@@ -223,6 +224,10 @@ export interface LayoutPlan {
  * layout with its history entry in one transaction. The previous sheet is removed only after the
  * commit, and the new one is removed if the commit fails, so the stored URL always has a file.
  * The caller must hold the grid's lock and pass the grid as `loadEditableGrid` returned it.
+ *
+ * `depthMapUrl` / `cutoutImageUrl` of the target frames are not taken from the plan: they belong to
+ * a frame's picture (see `derived-plan.ts`). A frame that keeps its picture keeps the stored
+ * values; a frame whose picture changes gets the files stored for the new picture, or null.
  */
 export async function applyLayout(
   grid: GridRecord,
@@ -237,10 +242,21 @@ export async function applyLayout(
     resolveHost: options?.resolveHost,
   };
 
+  const currentById = new Map(grid.frames.map((frame) => [frame.id, frame]));
+  const targetFrames = await Promise.all(
+    plan.targetFrames.map(async (frame) => {
+      const current = currentById.get(frame.id);
+      if (current && current.imageUrl === frame.imageUrl) {
+        return { ...frame, depthMapUrl: current.depthMapUrl, cutoutImageUrl: current.cutoutImageUrl };
+      }
+      return { ...frame, ...(await resolveDerivedColumns(frame.id, frame.imageUrl, mediaStore)) };
+    })
+  );
+
   let tileBuffers: Buffer[];
   try {
     tileBuffers = await Promise.all(
-      plan.targetFrames.map((frame) => loadAssetBytes(frame.imageUrl, loadOptions))
+      targetFrames.map((frame) => loadAssetBytes(frame.imageUrl, loadOptions))
     );
   } catch (error: unknown) {
     throw new GridRequestError(
@@ -254,7 +270,7 @@ export async function applyLayout(
     sheet = await stitchGridContactSheet({
       grid,
       project: grid.project,
-      framesInSlotOrder: plan.targetFrames,
+      framesInSlotOrder: targetFrames,
       tileBuffers,
     });
   } catch (error: unknown) {
@@ -280,7 +296,7 @@ export async function applyLayout(
         actionType: plan.actionType,
         snapshotJson: JSON.stringify(buildGridSnapshot(grid)),
       },
-      frames: plan.targetFrames,
+      frames: targetFrames,
       grid: {
         compositeGridUrl: upload.url,
         anchorSlot: plan.anchorSlot,

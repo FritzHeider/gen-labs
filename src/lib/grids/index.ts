@@ -13,4 +13,6 @@ export * from "./frame-inpaint";
 export * from "./grid-branching";
 export * from "./upscale-plan";
 export * from "./frame-upscale";
+export * from "./derived-plan";
+export * from "./frame-derived";
 export * from "./grid-download";

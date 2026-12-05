@@ -792,4 +792,101 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
       expect(registry.getCircuitBreaker().getState("fal")).toBe("closed");
     });
   });
+
+  // =========================================================================
+  // Depth and background removal: endpoints and payloads (task 5.2)
+  // =========================================================================
+  describe("Depth and background-removal calls (task 5.2)", () => {
+    function recordingFetch(answer: unknown) {
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const fetchFn: typeof fetch = vi.fn().mockImplementation(async (url, init) => {
+        calls.push({ url: url.toString(), body: JSON.parse(init?.body as string) });
+        return { ok: true, status: 200, json: async () => answer } as unknown as Response;
+      });
+      return { calls, fetchFn };
+    }
+
+    it("Fal depth: Depth Anything V2 preprocessor endpoint, image_url in, image.url out", async () => {
+      process.env.FAL_KEY = "test-fal-key";
+      const { calls, fetchFn } = recordingFetch({ image: { url: "https://fal.media/files/depth.png" } });
+      const res = await new FalProviderAdapter(fetchFn).estimateDepth({ imageUrl: "https://example.com/tile.png" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toMatch(/\/fal-ai\/image-preprocessors\/depth-anything\/v2$/);
+      expect(calls[0].body).toEqual({ image_url: "https://example.com/tile.png" });
+      expect(res).toMatchObject({
+        depthMapUrl: "https://fal.media/files/depth.png",
+        provider: "fal",
+        model: "fal-ai/image-preprocessors/depth-anything/v2",
+      });
+
+      // An answer without `image` is an error, not a guess at another field
+      const other = recordingFetch({ depth_map: { url: "https://fal.media/files/other.png" } });
+      await expect(
+        new FalProviderAdapter(other.fetchFn).estimateDepth({ imageUrl: "https://example.com/tile.png" })
+      ).rejects.toThrow(/missing depth map URL/);
+    });
+
+    it("Fal cutout: BRIA background removal endpoint, image_url in, image.url out, $0.018", async () => {
+      process.env.FAL_KEY = "test-fal-key";
+      const { calls, fetchFn } = recordingFetch({ image: { url: "https://fal.media/files/cutout.png" } });
+      const res = await new FalProviderAdapter(fetchFn).removeBackground({ imageUrl: "https://example.com/tile.png" });
+      expect(calls[0].url).toMatch(/\/fal-ai\/bria\/background\/remove$/);
+      expect(calls[0].body).toEqual({ image_url: "https://example.com/tile.png" });
+      expect(res).toMatchObject({
+        cutoutImageUrl: "https://fal.media/files/cutout.png",
+        provider: "fal",
+        model: "fal-ai/bria/background/remove",
+        estimatedUsd: 0.018,
+      });
+    });
+
+    it("Replicate depth: created through /predictions with the version id, read from grey_depth", async () => {
+      process.env.REPLICATE_API_TOKEN = "test-replicate-token";
+      const { calls, fetchFn } = recordingFetch({
+        id: "pred_depth",
+        status: "succeeded",
+        output: {
+          color_depth: "https://replicate.delivery/colour.png",
+          grey_depth: "https://replicate.delivery/grey.png",
+        },
+      });
+      const res = await new ReplicateProviderAdapter(fetchFn).estimateDepth({ imageUrl: "https://example.com/tile.png" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toMatch(/\/v1\/predictions$/);
+      expect(calls[0].url).not.toMatch(/\/models\//);
+      expect(calls[0].body).toEqual({
+        version: "b239ea33cff32bb7abb5db39ffe9a09c14cbc2894331d1ef66fe096eed88ebd4",
+        input: { image: "https://example.com/tile.png" },
+      });
+      expect(res.depthMapUrl).toBe("https://replicate.delivery/grey.png");
+      expect(res.model).toBe("chenxwh/depth-anything-v2:b239ea33cff32bb7abb5db39ffe9a09c14cbc2894331d1ef66fe096eed88ebd4");
+
+      // A model that answers with one picture is still read
+      const single = recordingFetch({ id: "pred_single", status: "succeeded", output: "https://replicate.delivery/one.png" });
+      const viaModel = await new ReplicateProviderAdapter(single.fetchFn).estimateDepth({
+        imageUrl: "https://example.com/tile.png",
+        model: "some-owner/official-depth",
+      });
+      expect(single.calls[0].url).toMatch(/\/v1\/models\/some-owner\/official-depth\/predictions$/);
+      expect(single.calls[0].body).toEqual({ input: { image: "https://example.com/tile.png" } });
+      expect(viaModel.depthMapUrl).toBe("https://replicate.delivery/one.png");
+    });
+
+    it("Replicate cutout: the official bria/remove-background model endpoint with input.image", async () => {
+      process.env.REPLICATE_API_TOKEN = "test-replicate-token";
+      const { calls, fetchFn } = recordingFetch({
+        id: "pred_cutout",
+        status: "succeeded",
+        output: "https://replicate.delivery/cutout.png",
+      });
+      const res = await new ReplicateProviderAdapter(fetchFn).removeBackground({ imageUrl: "https://example.com/tile.png" });
+      expect(calls[0].url).toMatch(/\/v1\/models\/bria\/remove-background\/predictions$/);
+      expect(calls[0].body).toEqual({ input: { image: "https://example.com/tile.png" } });
+      expect(res).toMatchObject({
+        cutoutImageUrl: "https://replicate.delivery/cutout.png",
+        provider: "replicate",
+        model: "bria/remove-background",
+      });
+    });
+  });
 });

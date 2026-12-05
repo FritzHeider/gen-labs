@@ -96,7 +96,16 @@ export interface StubInpaintCall {
 export interface StubSettings {
   /** The fill model repaints the whole picture, as a provider that ignores the mask would. */
   inpaintIgnoresMask?: boolean;
+  /** The depth model answers with a colour-mapped picture instead of a grey depth map. */
+  depthAsColour?: boolean;
+  /** The background-removal model answers with a picture that has no transparent pixel. */
+  cutoutOpaque?: boolean;
 }
+
+/** Version ids of Replicate community models the app names by version (POST /v1/predictions). */
+export const STUB_REPLICATE_VERSIONS: Record<string, string> = {
+  b239ea33cff32bb7abb5db39ffe9a09c14cbc2894331d1ef66fe096eed88ebd4: "chenxwh/depth-anything-v2",
+};
 
 export interface ProviderStubOptions {
   port?: number;
@@ -226,6 +235,18 @@ async function renderDepth(input: Buffer): Promise<Buffer> {
   return sharp(input).greyscale().blur(4).png().toBuffer();
 }
 
+/** The depth picture as a colour map (what a "colour depth" output looks like): grey → red/blue ramp. */
+async function renderColourDepth(input: Buffer): Promise<Buffer> {
+  const grey = await sharp(input).greyscale().blur(4).extractChannel(0).raw().toBuffer({ resolveWithObject: true });
+  const rgb = Buffer.alloc(grey.info.width * grey.info.height * 3);
+  for (let i = 0; i < grey.data.length; i++) {
+    rgb[i * 3] = grey.data[i];
+    rgb[i * 3 + 1] = 40;
+    rgb[i * 3 + 2] = 255 - grey.data[i];
+  }
+  return sharp(rgb, { raw: { width: grey.info.width, height: grey.info.height, channels: 3 } }).png().toBuffer();
+}
+
 /** A real PCM WAV file: a quiet 220 Hz tone of the requested length. */
 function renderWav(durationSeconds: number): Buffer {
   const sampleRate = 8000;
@@ -316,7 +337,7 @@ async function runMediaModel(
   model: string,
   input: Record<string, unknown>,
   settings: StubSettings = {}
-): Promise<{ kind: ModelKind; url: string; width?: number; height?: number }> {
+): Promise<{ kind: ModelKind; url: string; colourUrl?: string; width?: number; height?: number }> {
   const kind = kindOfModel(model);
   const prompt = str(input.prompt, model);
   switch (kind) {
@@ -338,10 +359,16 @@ async function runMediaModel(
       );
       return { kind, url: pngDataUrl(bytes) };
     }
-    case "depth":
-      return { kind, url: pngDataUrl(await renderDepth(await sourceImage(input.image_url, model))) };
-    case "rmbg":
-      return { kind, url: pngDataUrl(await renderCutout(await sourceImage(input.image_url, model))) };
+    case "depth": {
+      const source = await sourceImage(input.image_url, model);
+      const colourUrl = pngDataUrl(await renderColourDepth(source));
+      return { kind, url: settings.depthAsColour ? colourUrl : pngDataUrl(await renderDepth(source)), colourUrl };
+    }
+    case "rmbg": {
+      const source = await sourceImage(input.image_url, model);
+      const bytes = settings.cutoutOpaque ? await sharp(source).ensureAlpha().png().toBuffer() : await renderCutout(source);
+      return { kind, url: pngDataUrl(bytes) };
+    }
     case "video": {
       const bytes = await renderMp4(await sourceImage(input.image_url, prompt), num(input.duration, 5));
       return { kind, url: `data:video/mp4;base64,${bytes.toString("base64")}` };
@@ -360,9 +387,8 @@ function falResponse(result: Awaited<ReturnType<typeof runMediaModel>>, seed: un
       return { images: [image] };
     case "upscale":
     case "rmbg":
-      return { image };
     case "depth":
-      return { image, depth_map: image };
+      return { image };
     case "video":
       return { video: { url: result.url, content_type: "video/mp4" } };
     case "audio":
@@ -545,7 +571,9 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
         return send(res, 200, { ok: true });
       }
       if (method === "POST" && pathname === "/__stub/set") {
-        settings = { ...settings, inpaintIgnoresMask: body.inpaintIgnoresMask === true };
+        for (const name of ["inpaintIgnoresMask", "depthAsColour", "cutoutOpaque"] as const) {
+          if (name in body) settings = { ...settings, [name]: body[name] === true };
+        }
         return send(res, 200, { ok: true, settings });
       }
       if (method === "POST" && pathname === "/__stub/delay") {
@@ -648,8 +676,13 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
 
     if (provider === "replicate") {
       const create = rest.match(/^\/v1\/models\/(.+)\/predictions$/);
-      if (method === "POST" && create) {
-        const model = create[1];
+      // Community models are created through /v1/predictions with a version id
+      const byVersion = method === "POST" && rest === "/v1/predictions";
+      if (byVersion && !STUB_REPLICATE_VERSIONS[str(body.version)]) {
+        throw new StubHttpError(422, "provider stub: unknown or missing model version");
+      }
+      if (method === "POST" && (create || byVersion)) {
+        const model = create ? create[1] : STUB_REPLICATE_VERSIONS[str(body.version)];
         record.model = model;
         const input = (body.input ?? {}) as Record<string, unknown>;
         noteInpaint(provider, model, replicateInput(input));
@@ -660,7 +693,11 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
           model,
           status: "succeeded",
           input: summarise(input),
-          output: result.url,
+          // Depth Anything V2 answers with two pictures; every other model with one URL
+          output:
+            result.kind === "depth" && /depth-anything-v2/.test(model)
+              ? { color_depth: result.colourUrl, grey_depth: result.url }
+              : result.url,
           error: null,
           urls: {
             get: `${origin}/replicate/v1/predictions/${id}`,

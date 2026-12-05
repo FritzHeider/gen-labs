@@ -213,13 +213,15 @@ export class FalProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Depth Map Estimation (depth_map) — default: fal-ai/depth-anything-v2
+  // 4. Depth Map Estimation (depth_map) — default: fal-ai/image-preprocessors/depth-anything/v2
+  //    (Depth Anything V2; input `image_url`, output `image.url`, a PNG. `fal-ai/depth-anything-v2`
+  //    is not a Fal endpoint. Model page read 2026-12-05.)
   // ---------------------------------------------------------------------------
   public async estimateDepth(options: EstimateDepthOptions): Promise<EstimateDepthResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "fal-ai/depth-anything-v2";
+    const model = options.model ?? "fal-ai/image-preprocessors/depth-anything/v2";
 
     const payload = {
       image_url: options.imageUrl,
@@ -227,15 +229,15 @@ export class FalProviderAdapter implements AIProviderAdapter {
 
     const data = await this.callModel<{
       image?: { url: string };
-      depth_map?: { url: string };
     }>("depth_map", "Depth estimation", model, payload, fetchFn, apiKey);
 
-    const depthMapUrl = data.depth_map?.url ?? data.image?.url;
+    const depthMapUrl = data.image?.url;
     if (!depthMapUrl) {
       throw new Error(`[Fal.ai] Response missing depth map URL for model ${model}`);
     }
 
     const latencyMs = Math.round(performance.now() - startTime);
+    // An estimate: the model page states no per-picture price
     const estimatedUsd = 0.005;
 
     return {
@@ -248,13 +250,15 @@ export class FalProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Background Removal (remove_bg) — default: fal-ai/bria-rmbg
+  // 5. Background Removal (remove_bg) — default: fal-ai/bria/background/remove
+  //    (BRIA background removal; input `image_url`, output `image.url`, a PNG, $0.018 per picture.
+  //    `fal-ai/bria-rmbg` is not a Fal endpoint. Model page read 2026-12-05.)
   // ---------------------------------------------------------------------------
   public async removeBackground(options: RemoveBackgroundOptions): Promise<RemoveBackgroundResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "fal-ai/bria-rmbg";
+    const model = options.model ?? "fal-ai/bria/background/remove";
 
     const payload = {
       image_url: options.imageUrl,
@@ -270,7 +274,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
     }
 
     const latencyMs = Math.round(performance.now() - startTime);
-    const estimatedUsd = 0.005;
+    const estimatedUsd = 0.018;
 
     return {
       cutoutImageUrl,

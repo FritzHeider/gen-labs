@@ -96,7 +96,20 @@ stored and still reports `tile_started` / `tile_completed` for it, so each strea
 
 `GET /api/grids/{gridId}/download-zip?include=best|tiles|upscales` (default `best`) streams one archive.
 
-- `best`: per slot the best current upscale (highest tier, then PNG, WebP, JPEG, then newest), else the tile file. `tiles`: the 9 tile files. `upscales`: every current upscale.
-- Names: `{slot, 2 digits}_{shot type}_{tier or "tile"}[_face].{ext}`, plus `contact_sheet.webp` and `manifest.json` (grid id, prompt, aspect ratio, and per file: slot, frame id, source, tier, format, size, face flag, prompt).
+- `best`: per slot the best current upscale (highest tier, then PNG, WebP, JPEG, then newest), else the tile file, followed by the tile's current depth map and cutout when they exist (manifest source `depth` / `cutout`). `tiles`: the 9 tile files. `upscales`: every current upscale.
+- Names: `{slot, 2 digits}_{shot type}_{tier or "tile"}[_face].{ext}`, `{slot}_{shot type}_depth.png` / `_cutout.png`, plus `contact_sheet.webp` and `manifest.json` (grid id, prompt, aspect ratio, and per file: slot, frame id, source, tier, format, size, face flag, prompt).
 - Entries are stored uncompressed with `archiver` and read from storage one at a time. Every file is checked to exist before the first byte is sent, so a missing file is a 500 JSON answer, not a cut-off archive.
 - Errors: 400 unknown `include`, 404 unknown grid, 409 grid generating, no tile picture, or (`upscales`) no current upscale.
+
+## Depth map and cutout (`frame-derived.ts`, `derived-plan.ts`)
+
+`POST /api/frames/{frameId}/depth-and-cutout` with an optional body `{ outputs?: ("depth" | "cutout")[] }` (default both) makes the tile's depth map and its transparent subject cutout. `GET` on the same path returns what the tile's current picture has.
+
+- Files: `derived/{frameId}/{sourceKey}/depth.png` and `cutout.png`, each with a small `.json` beside it (size, provider, model, and for depth the provider picture's bit depth). `sourceKey` is the first 12 hex digits of SHA-256 of the tile's `imageUrl`, so the files belong to one picture of one frame.
+- `GridFrame.depthMapUrl` / `cutoutImageUrl` hold the URLs for the picture the frame shows now, or null. `applyLayout` keeps this true for every layout change: a frame that keeps its picture keeps its values (reorder); a frame whose picture changes gets the files stored for that picture, else null (regenerate and inpaint clear them, a history restore finds the old files again). The values in a history snapshot are not used.
+- Depth map: the provider picture is converted to one grey channel, stretched so its darkest and brightest value become 0 and 65535, resized to the tile's size if needed, and written as a 16-bit greyscale PNG. The provider's polarity is kept. The file is 16-bit; the precision is the provider's, reported as `sourceBitDepth` (8 means 256 levels). A colour-mapped or flat picture is refused (502).
+- Cutout: must have an alpha channel with some transparent and some visible pixels (else 502); stored as 8-bit RGBA PNG at the tile's size.
+- An output already stored for the current picture is not made again (200 `reused: true` when nothing was made, 201 otherwise). The two provider calls run in parallel. If one fails and the other is stored, the answer is 502 with `error`, `failedOutput` and the stored output; a retry makes only the missing one.
+- Locks: requests for one frame run one after the other (`withFrameExportLock`). The providers are called without the grid lock; the frame row is then written under `withGridLock`, which checks the tile still shows the same picture (409 if not; the files stay and are found if that picture is restored). No history entry is written and `version` does not change. Order is always frame-export lock, then grid lock.
+- Errors: 400 bad body, 404 unknown frame, 409 grid generating / no picture / picture changed, 422 tile unreadable, 502 providers failed or returned an unusable picture, 503 no provider configured. If the row write fails, the files written by the request are removed.
+- Not done: no `force` option to make an output again, no DELETE, and files of earlier pictures or deleted frames are never removed.
