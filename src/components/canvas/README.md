@@ -24,7 +24,7 @@ from slot N of …" with an "Open parent" button for a child grid, and one chip 
 
 ## UpscalePanel
 
-"Upscale / Export" for one tile. Opened with the tile's upscale button (`grid-upscale-{n}`) or `U` on a focused tile; only one of the four tile panels is open at a time.
+"Upscale / Export" for one tile. Opened with the tile's upscale button (`grid-upscale-{n}`) or `U` on a focused tile; only one of the five tile panels (camera rig, inpaint, branch, upscale, transition: see `src/components/video/README.md`) is open at a time.
 
 - Controls: tier buttons with the target pixel size (`upscale-tier-1K|2K|4K`), format (`upscale-format`), face restoration (`upscale-face-enhance`), apply (`upscale-apply`).
 - The panel talks to `/api/frames/{frameId}/upscale` itself. It does not lock the grid, because an export does not change it.

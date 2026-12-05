@@ -1,11 +1,13 @@
 import { AIProviderEndpointError } from "./errors";
 
-export type AIEndpointProvider = "openai" | "anthropic" | "fal" | "replicate";
+export type AIEndpointProvider = "openai" | "anthropic" | "fal" | "fal_queue" | "replicate";
 
 const ENDPOINTS: Record<AIEndpointProvider, { variable: string; defaultUrl: string }> = {
   openai: { variable: "OPENAI_BASE_URL", defaultUrl: "https://api.openai.com/v1" },
   anthropic: { variable: "ANTHROPIC_BASE_URL", defaultUrl: "https://api.anthropic.com/v1" },
   fal: { variable: "FAL_BASE_URL", defaultUrl: "https://fal.run" },
+  // Fal's queue API, used for models that render for minutes (video)
+  fal_queue: { variable: "FAL_QUEUE_BASE_URL", defaultUrl: "https://queue.fal.run" },
   replicate: { variable: "REPLICATE_BASE_URL", defaultUrl: "https://api.replicate.com/v1" },
 };
 

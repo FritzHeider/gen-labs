@@ -9,6 +9,7 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  Film,
   GitBranch,
   GripVertical,
   History,
@@ -24,6 +25,7 @@ import MaskBrushPanel, { InpaintRequest } from "@/components/inpaint/MaskBrushPa
 import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 import UpscalePanel from "./UpscalePanel";
+import TransitionPanel from "@/components/video/TransitionPanel";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 
@@ -195,6 +197,7 @@ export default function GridCanvas({
   const [branchError, setBranchError] = useState<string | null>(null);
   /** Frame id of the tile whose upscale / export panel is open. */
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
+  const [transitionFrameId, setTransitionFrameId] = useState<string | null>(null);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
@@ -271,6 +274,7 @@ export default function GridCanvas({
     setBranchFrameId(null);
     setBranchError(null);
     setUpscaleFrameId(null);
+    setTransitionFrameId(null);
     setUpscalesByFrame({});
     setDerivedByFrame({});
     setShowingBefore([]);
@@ -400,8 +404,8 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
-  /** Opens one of the four tile panels (or closes it when it is open); the others close. */
-  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch" | "upscale", frameId: string | null) => {
+  /** Opens one of the five tile panels (or closes it when it is open); the others close. */
+  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch" | "upscale" | "transition", frameId: string | null) => {
     setRigError(null);
     setInpaintError(null);
     setBranchError(null);
@@ -409,6 +413,7 @@ export default function GridCanvas({
     setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
     setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
     setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
+    setTransitionFrameId((current) => (panel === "transition" && current !== frameId ? frameId : null));
   }, []);
 
   /** Starts a new grid from one tile; an API error is shown in the panel and this grid stays. */
@@ -503,6 +508,15 @@ export default function GridCanvas({
       }
       return;
     }
+    // V on a focused tile opens "Animate to Frame"
+    if (event.key.toLowerCase() === "v" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id && slot.imageUrl) {
+        event.preventDefault();
+        togglePanel("transition", slot.id);
+      }
+      return;
+    }
     if (!event.shiftKey) return;
     const column = (slotIndex - 1) % 3;
     let target: number | null = null;
@@ -520,6 +534,7 @@ export default function GridCanvas({
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
   const upscaleSlot = upscaleFrameId ? slots.find((slot) => slot.id === upscaleFrameId) : undefined;
+  const transitionSlot = transitionFrameId ? slots.find((slot) => slot.id === transitionFrameId) : undefined;
   const zipClass =
     "px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5";
 
@@ -808,6 +823,23 @@ export default function GridCanvas({
                       <Maximize2 className="w-3 h-3" />
                     </button>
                   )}
+                  {editable && slot.id && slot.imageUrl && (
+                    <button
+                      type="button"
+                      aria-label={`Animate to Frame: slot ${slot.frameIndex}`}
+                      aria-expanded={transitionFrameId === slot.id}
+                      title="Animate to Frame (V)"
+                      data-testid={`grid-transition-${slot.frameIndex}`}
+                      onClick={() => togglePanel("transition", slot.id ?? null)}
+                      className={`rounded border p-0.5 cursor-pointer ${
+                        transitionFrameId === slot.id
+                          ? "bg-amber-600 border-amber-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
+                      }`}
+                    >
+                      <Film className="w-3 h-3" />
+                    </button>
+                  )}
                   {editable && (
                     <select
                       aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
@@ -929,6 +961,24 @@ export default function GridCanvas({
             if (gridId) void loadUpscales(gridId);
           }}
           onClose={() => setUpscaleFrameId(null)}
+        />
+      )}
+
+      {editable && transitionSlot?.id && transitionSlot.imageUrl && (
+        <TransitionPanel
+          key={`${transitionSlot.id}:${transitionSlot.imageUrl}`}
+          tile={{
+            id: transitionSlot.id,
+            frameIndex: transitionSlot.frameIndex,
+            shotType: transitionSlot.shotType,
+            imageUrl: transitionSlot.imageUrl,
+          }}
+          candidates={slots.flatMap((slot) =>
+            slot.id && slot.imageUrl && slot.id !== transitionSlot.id
+              ? [{ id: slot.id, frameIndex: slot.frameIndex, shotType: slot.shotType, imageUrl: slot.imageUrl }]
+              : []
+          )}
+          onClose={() => setTransitionFrameId(null)}
         />
       )}
 

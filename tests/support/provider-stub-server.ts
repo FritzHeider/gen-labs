@@ -14,13 +14,15 @@ import {
   STYLE_DNA_FIXTURE,
   buildBranchFixture,
   buildUpscaleDirectorFixture,
+  buildVideoDirectorFixture,
   buildPinboardFixture,
   buildRegenerationFixture,
 } from "./llm-fixtures";
 
 /**
  * Test-only HTTP server that speaks the wire formats of the four AI providers the app calls
- * (OpenAI chat completions, Anthropic messages, Fal synchronous models, Replicate predictions).
+ * (OpenAI chat completions, Anthropic messages, Fal synchronous models and its queue API, Replicate
+ * predictions).
  * The production adapters reach it through their base URL environment variables, so tests and
  * local `next start` checks run the real HTTP code paths without provider keys.
  *
@@ -93,6 +95,25 @@ export interface StubInpaintCall {
   mask: Buffer | null;
 }
 
+/** What a video model was sent, in full (`requests[].body` is shortened). */
+export interface StubVideoCall {
+  provider: StubProvider;
+  model: string;
+  prompt: string;
+  negativePrompt: unknown;
+  /** As sent: Fal takes a string ("5"), Replicate a number. */
+  duration: unknown;
+  cfgScale: unknown;
+  /** Replicate Kling `mode`. */
+  mode: unknown;
+  hasEndImage: boolean;
+  /** The media types and bytes of the two pictures, when they came as data URLs. */
+  startMediaType: string | null;
+  endMediaType: string | null;
+  startImage: Buffer | null;
+  endImage: Buffer | null;
+}
+
 export interface StubSettings {
   /** The fill model repaints the whole picture, as a provider that ignores the mask would. */
   inpaintIgnoresMask?: boolean;
@@ -100,6 +121,12 @@ export interface StubSettings {
   depthAsColour?: boolean;
   /** The background-removal model answers with a picture that has no transparent pixel. */
   cutoutOpaque?: boolean;
+  /** The video model answers with a PNG picture instead of an MP4. */
+  videoNotVideo?: boolean;
+  /** A Fal queue request ends `COMPLETED` with an `error` and its result answers 500. */
+  videoQueueError?: boolean;
+  /** A Fal queue request stays `IN_PROGRESS` for this long after it was submitted. */
+  videoQueueHoldMs?: number;
 }
 
 /** Version ids of Replicate community models the app names by version (POST /v1/predictions). */
@@ -120,6 +147,8 @@ export interface ProviderStub {
   requests: StubRequestRecord[];
   /** Every fill / inpaint model call so far, with the full picture and mask. */
   inpaintCalls: StubInpaintCall[];
+  /** Every video model call so far, with both pictures. */
+  videoCalls: StubVideoCall[];
   /** Changes how the stub's models behave until the next reset. */
   set(settings: StubSettings): void;
   /** Makes upcoming matching provider requests fail. */
@@ -271,19 +300,34 @@ function renderWav(durationSeconds: number): Buffer {
   return Buffer.concat([header, data]);
 }
 
-/** A real H.264 MP4 of the start image, rendered with the project's ffmpeg binary. */
-async function renderMp4(startImage: Buffer, durationSeconds: number): Promise<Buffer> {
+/**
+ * A real H.264 MP4, rendered with the project's ffmpeg binary: 5 s (or 10 s) at 12 fps, 320 px
+ * wide. The first half shows the start image; the second half shows the end image when one was
+ * sent, so a caller can be tested for passing its end frame on.
+ */
+async function renderMp4(startImage: Buffer, endImage: Buffer | null, durationSeconds: number): Promise<Buffer> {
   const { path: ffmpegPath } = (await import("@ffmpeg-installer/ffmpeg")).default as { path: string };
   const dir = await mkdtemp(path.join(tmpdir(), "provider-stub-"));
   try {
-    const framePath = path.join(dir, "frame.png");
+    const startPath = path.join(dir, "start.png");
+    const endPath = path.join(dir, "end.png");
     const outPath = path.join(dir, "out.mp4");
-    await sharp(startImage).resize(320, 180, { fit: "cover" }).png().toFile(framePath);
-    const seconds = Math.min(10, Math.max(1, Math.round(durationSeconds)));
+    const meta = await sharp(startImage).metadata();
+    const width = 320;
+    const height = Math.max(2, Math.round((width * (meta.height ?? 180)) / (meta.width ?? 320) / 2) * 2);
+    await sharp(startImage).resize(width, height, { fit: "cover" }).png().toFile(startPath);
+    await sharp(endImage ?? startImage).resize(width, height, { fit: "cover" }).png().toFile(endPath);
+    const half = String(Math.min(10, Math.max(1, Math.round(durationSeconds))) / 2);
     await new Promise<void>((resolve, reject) => {
       execFile(
         ffmpegPath,
-        ["-y", "-loop", "1", "-i", framePath, "-t", String(seconds), "-r", "12", "-pix_fmt", "yuv420p", "-c:v", "libx264", outPath],
+        [
+          "-y",
+          "-framerate", "12", "-loop", "1", "-t", half, "-i", startPath,
+          "-framerate", "12", "-loop", "1", "-t", half, "-i", endPath,
+          "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]",
+          "-map", "[v]", "-r", "12", "-pix_fmt", "yuv420p", "-c:v", "libx264", outPath,
+        ],
         (error) => (error ? reject(error) : resolve())
       );
     });
@@ -370,7 +414,12 @@ async function runMediaModel(
       return { kind, url: pngDataUrl(bytes) };
     }
     case "video": {
-      const bytes = await renderMp4(await sourceImage(input.image_url, prompt), num(input.duration, 5));
+      const start = await sourceImage(input.image_url, prompt);
+      if (settings.videoNotVideo) {
+        return { kind, url: pngDataUrl(await sharp(start).png().toBuffer()) };
+      }
+      const seconds = Number(input.duration);
+      const bytes = await renderMp4(start, decodeDataUrl(input.tail_image_url), Number.isFinite(seconds) ? seconds : 5);
       return { kind, url: `data:video/mp4;base64,${bytes.toString("base64")}` };
     }
     case "audio":
@@ -409,6 +458,9 @@ function replicateInput(input: Record<string, unknown>): Record<string, unknown>
     upscale_factor: input.scale,
     duration: input.duration,
     output_format: input.output_format,
+    tail_image_url: input.end_image,
+    negative_prompt: input.negative_prompt,
+    mode: input.mode,
   };
 }
 
@@ -460,6 +512,7 @@ function llmFixtureFor(systemPrompt: string, userMessage: string): unknown {
   }
   if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
   if (/Upscale Director/.test(systemPrompt)) return buildUpscaleDirectorFixture(userMessage);
+  if (/Image-to-Video Transition Orchestrator/.test(systemPrompt)) return buildVideoDirectorFixture(userMessage);
   throw new StubHttpError(400, "provider stub: no fixture for this system prompt (add one in tests/support/llm-fixtures.ts)");
 }
 
@@ -497,7 +550,35 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
   let delays: Array<StubDelayRule & { remaining: number }> = [];
   const predictions = new Map<string, Record<string, unknown>>();
   const inpaintCalls: StubInpaintCall[] = [];
+  const videoCalls: StubVideoCall[] = [];
   let settings: StubSettings = {};
+  /** Fal queue requests by id. */
+  const queued = new Map<
+    string,
+    { result: unknown; failed: boolean; submittedAtMs: number; statusChecks: number; cancelled: boolean }
+  >();
+
+  const mediaTypeOf = (value: unknown): string | null =>
+    typeof value === "string" ? (value.match(/^data:([^;,]+)[;,]/)?.[1] ?? null) : null;
+
+  /** `input` uses Fal field names. */
+  function noteVideo(provider: StubProvider, model: string, input: Record<string, unknown>): void {
+    if (kindOfModel(model) !== "video") return;
+    videoCalls.push({
+      provider,
+      model,
+      prompt: str(input.prompt),
+      negativePrompt: input.negative_prompt,
+      duration: input.duration,
+      cfgScale: input.cfg_scale,
+      mode: input.mode,
+      hasEndImage: typeof input.tail_image_url === "string" && input.tail_image_url.length > 0,
+      startMediaType: mediaTypeOf(input.image_url),
+      endMediaType: mediaTypeOf(input.tail_image_url),
+      startImage: decodeDataUrl(input.image_url),
+      endImage: decodeDataUrl(input.tail_image_url),
+    });
+  }
 
   function noteInpaint(provider: StubProvider, model: string, input: Record<string, unknown>): void {
     if (kindOfModel(model) !== "inpaint") return;
@@ -565,15 +646,17 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       if (method === "POST" && pathname === "/__stub/reset") {
         requests.length = 0;
         inpaintCalls.length = 0;
+        videoCalls.length = 0;
         failures = [];
         delays = [];
         settings = {};
         return send(res, 200, { ok: true });
       }
       if (method === "POST" && pathname === "/__stub/set") {
-        for (const name of ["inpaintIgnoresMask", "depthAsColour", "cutoutOpaque"] as const) {
+        for (const name of ["inpaintIgnoresMask", "depthAsColour", "cutoutOpaque", "videoNotVideo", "videoQueueError"] as const) {
           if (name in body) settings = { ...settings, [name]: body[name] === true };
         }
+        if ("videoQueueHoldMs" in body) settings = { ...settings, videoQueueHoldMs: num(body.videoQueueHoldMs, 0) };
         return send(res, 200, { ok: true, settings });
       }
       if (method === "POST" && pathname === "/__stub/delay") {
@@ -600,7 +683,11 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       throw new StubHttpError(404, "provider stub: unknown control endpoint");
     }
 
-    const provider = (["openai", "anthropic", "fal", "replicate"] as const).find((name) => pathname.startsWith(`/${name}/`));
+    // Fal's queue API lives under its own base URL (/fal-queue), with the same key
+    const isFalQueue = pathname.startsWith("/fal-queue/");
+    const provider = isFalQueue
+      ? "fal"
+      : (["openai", "anthropic", "fal", "replicate"] as const).find((name) => pathname.startsWith(`/${name}/`));
     if (!provider) {
       throw new StubHttpError(404, `provider stub: no route for ${method} ${pathname}`);
     }
@@ -609,7 +696,37 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     if (!record.authorized) {
       throw new StubHttpError(401, "provider stub: missing or wrong API key");
     }
-    const rest = pathname.slice(provider.length + 1);
+    const rest = pathname.slice(isFalQueue ? "/fal-queue".length : provider.length + 1);
+
+    if (isFalQueue) {
+      const followUp = rest.match(/^\/(.+)\/requests\/([a-z0-9]+)(\/status|\/cancel)?$/);
+      if (followUp) {
+        // Status, result and cancel: never held or failed by the delay and failure rules
+        const entry = queued.get(followUp[2]);
+        if (!entry) throw new StubHttpError(404, "provider stub: unknown queue request");
+        record.model = followUp[1];
+        if (followUp[3] === "/cancel" && method === "PUT") {
+          entry.cancelled = true;
+          return send(res, 202, { status: "CANCELLATION_REQUESTED" });
+        }
+        if (followUp[3] === "/status" && method === "GET") {
+          entry.statusChecks += 1;
+          const holdMs = settings.videoQueueHoldMs ?? 0;
+          const running = entry.statusChecks === 1 || performance.now() - entry.submittedAtMs < holdMs;
+          if (running) return send(res, 202, { status: "IN_PROGRESS", request_id: followUp[2] });
+          return send(res, 200, {
+            status: "COMPLETED",
+            request_id: followUp[2],
+            ...(entry.failed ? { error: "provider stub: the queued request failed", error_type: "internal_error" } : {}),
+          });
+        }
+        if (!followUp[3] && method === "GET") {
+          if (entry.failed) throw new StubHttpError(500, "provider stub: the queued request failed");
+          return send(res, 200, entry.result);
+        }
+        throw new StubHttpError(405, `provider stub: no route for ${method} ${pathname}`);
+      }
+    }
 
     const held = delays.find((rule) => rule.provider === provider && rule.remaining > 0);
     if (held) {
@@ -667,10 +784,30 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       });
     }
 
+    if (isFalQueue && method === "POST" && rest.length > 1) {
+      const model = rest.slice(1);
+      record.model = model;
+      noteVideo("fal", model, body);
+      const failed = settings.videoQueueError === true;
+      const result = failed ? null : falResponse(await runMediaModel(model, body, settings), body.seed);
+      const id = randomUUID().replace(/-/g, "");
+      queued.set(id, { result, failed, submittedAtMs: performance.now(), statusChecks: 0, cancelled: false });
+      // Like the real API, the follow-up URLs name the app (two path segments), not the full model path
+      const base = `${origin}/fal-queue/${model.split("/").slice(0, 2).join("/")}/requests/${id}`;
+      return send(res, 200, {
+        status: "IN_QUEUE",
+        request_id: id,
+        response_url: base,
+        status_url: `${base}/status`,
+        cancel_url: `${base}/cancel`,
+      });
+    }
+
     if (provider === "fal" && method === "POST" && rest.length > 1) {
       const model = rest.slice(1);
       record.model = model;
       noteInpaint(provider, model, body);
+      noteVideo(provider, model, body);
       return send(res, 200, falResponse(await runMediaModel(model, body, settings), body.seed));
     }
 
@@ -686,6 +823,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
         record.model = model;
         const input = (body.input ?? {}) as Record<string, unknown>;
         noteInpaint(provider, model, replicateInput(input));
+        noteVideo(provider, model, replicateInput(input));
         const result = await runMediaModel(model, replicateInput(input), settings);
         const id = randomUUID().replace(/-/g, "");
         const done = {
@@ -772,6 +910,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     port,
     requests,
     inpaintCalls,
+    videoCalls,
     set(next) {
       settings = { ...settings, ...next };
     },
@@ -780,6 +919,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     reset() {
       requests.length = 0;
       inpaintCalls.length = 0;
+      videoCalls.length = 0;
       failures = [];
       delays = [];
       settings = {};
@@ -792,6 +932,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
         ANTHROPIC_BASE_URL: `${origin}/anthropic/v1`,
         FAL_KEY: apiKey,
         FAL_BASE_URL: `${origin}/fal`,
+        FAL_QUEUE_BASE_URL: `${origin}/fal-queue`,
         REPLICATE_API_TOKEN: apiKey,
         REPLICATE_BASE_URL: `${origin}/replicate/v1`,
       };

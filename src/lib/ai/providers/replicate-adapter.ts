@@ -403,30 +403,38 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Image-to-Video (video_gen) — default: kwaivgi/kling-v1.6-standard
+  // 6. Image-to-Video (video_gen) — default: kwaivgi/kling-v2.1. Input `start_image`, `end_image`
+  //    (needs `mode: "pro"`), `prompt`, `negative_prompt`, `duration` 5 | 10. Field names and the
+  //    price are from search snippets; the model page could not be read (2026-12-05).
   // ---------------------------------------------------------------------------
   public async generateVideo(options: GenerateVideoOptions): Promise<GenerateVideoResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "kwaivgi/kling-v1.6-standard";
-    const durationSeconds = options.durationSeconds ?? 5;
+    const model = options.model ?? "kwaivgi/kling-v2.1";
+    const durationSeconds = (options.durationSeconds ?? 5) >= 10 ? 10 : 5;
+    const mode = options.endImageUrl ? "pro" : "standard";
 
     const input: Record<string, unknown> = {
       start_image: options.startImageUrl,
       prompt: options.prompt ?? "cinematic camera trajectory",
       duration: durationSeconds,
+      mode,
     };
 
     if (options.endImageUrl) {
       input.end_image = options.endImageUrl;
+    }
+    if (options.negativePrompt) {
+      input.negative_prompt = options.negativePrompt;
     }
 
     const prediction = await this.runPrediction("video_gen", model, input, fetchFn, apiKey);
     const videoUrl = this.extractSingleUrl(prediction.output);
 
     const latencyMs = Math.round(performance.now() - startTime);
-    const estimatedUsd = 0.25;
+    // Unconfirmed per-second figures (standard 720p / pro 1080p)
+    const estimatedUsd = Math.round(durationSeconds * (mode === "pro" ? 0.09 : 0.05) * 1000) / 1000;
 
     return {
       videoUrl,

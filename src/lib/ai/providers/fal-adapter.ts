@@ -18,11 +18,40 @@ import {
   GenerateFoleyResult,
 } from "./types";
 import { getProviderBaseUrl } from "../endpoints";
+import { AIProviderTimeoutError } from "../errors";
 import { withProviderDeadline } from "./request-timeout";
+
+const CANCEL_TIMEOUT_MS = 5_000;
+
+/** Kling 1.0 Standard image-to-video; takes an optional end frame (`tail_image_url`). Model page read 2026-12-05. */
+export const FAL_VIDEO_MODEL = "fal-ai/kling-video/v1/standard/image-to-video";
+/** Price on the model page, per second of video. */
+export const FAL_VIDEO_USD_PER_SECOND = 0.045;
+
+/** Waits `ms`, or rejects with the signal's reason as soon as it is aborted. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 
 export class FalProviderAdapter implements AIProviderAdapter {
   public readonly name: AIProviderName = "fal";
   private readonly defaultFetchFn: typeof fetch;
+  /** Pause between two status checks of a queued request. */
+  public pollIntervalMs: number = 1000;
 
   constructor(fetchFn?: typeof fetch) {
     this.defaultFetchFn = fetchFn ?? globalThis.fetch;
@@ -74,6 +103,119 @@ export class FalProviderAdapter implements AIProviderAdapter {
 
       return (await res.json()) as T;
     });
+  }
+
+  /**
+   * One model call through Fal's queue API, for models that render for minutes: submit, poll the
+   * status URL until the request is `COMPLETED`, then read the result. All of it runs under the
+   * one deadline of the operation; when the deadline passes, a request that was submitted is
+   * cancelled (best effort) so it does not keep rendering unseen.
+   *
+   * The status, result and cancel URLs come from the submit answer. They are only followed when
+   * they point at the queue's own origin, because the API key is sent with them.
+   */
+  private async callQueuedModel<T>(
+    operation: AIOperation,
+    label: string,
+    model: string,
+    payload: Record<string, unknown>,
+    fetchFn: typeof fetch,
+    apiKey: string
+  ): Promise<T> {
+    const headers = { Authorization: `Key ${apiKey}` };
+    let cancelUrl: string | null = null;
+    let finished = false;
+
+    try {
+      return await withProviderDeadline("fal", operation, async (signal) => {
+        const queueBase = getProviderBaseUrl("fal_queue");
+        const queueOrigin = new URL(queueBase).origin;
+        const sameOrigin = (value: unknown, name: string): string => {
+          let origin: string | null = null;
+          if (typeof value === "string") {
+            try {
+              origin = new URL(value).origin;
+            } catch {
+              origin = null;
+            }
+          }
+          if (origin !== queueOrigin) {
+            throw new Error(`[Fal.ai] ${label}: the queue answered with a ${name} outside ${queueOrigin}; it is not followed`);
+          }
+          return value as string;
+        };
+
+        const submit = await fetchFn(`${queueBase}/${model}`, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal,
+        });
+        if (!submit.ok) {
+          throw new Error(`[Fal.ai] ${label} failed (${submit.status}): ${await submit.text()}`);
+        }
+        const queued = (await submit.json()) as {
+          request_id?: string;
+          status_url?: string;
+          response_url?: string;
+          cancel_url?: string;
+        };
+        const statusUrl = sameOrigin(queued.status_url, "status_url");
+        const responseUrl = sameOrigin(queued.response_url, "response_url");
+        try {
+          cancelUrl = sameOrigin(queued.cancel_url, "cancel_url");
+        } catch {
+          cancelUrl = null;
+        }
+
+        // No attempt cap: the deadline ends the loop.
+        for (;;) {
+          const poll = await fetchFn(statusUrl, { headers, signal });
+          if (!poll.ok) {
+            throw new Error(`[Fal.ai] ${label} status check failed (${poll.status}): ${await poll.text()}`);
+          }
+          const status = (await poll.json()) as { status?: string; error?: unknown };
+          if (status.status === "COMPLETED") {
+            finished = true;
+            if (status.error) {
+              const detail = typeof status.error === "string" ? status.error : JSON.stringify(status.error);
+              throw new Error(`[Fal.ai] ${label} failed in the queue: ${detail}`);
+            }
+            break;
+          }
+          if (status.status !== "IN_QUEUE" && status.status !== "IN_PROGRESS") {
+            throw new Error(`[Fal.ai] ${label}: unexpected queue status ${JSON.stringify(status.status)}`);
+          }
+          await sleep(this.pollIntervalMs, signal);
+          signal.throwIfAborted();
+        }
+
+        const result = await fetchFn(responseUrl, { headers, signal });
+        if (!result.ok) {
+          throw new Error(`[Fal.ai] ${label} failed (${result.status}): ${await result.text()}`);
+        }
+        return (await result.json()) as T;
+      });
+    } catch (err) {
+      if (err instanceof AIProviderTimeoutError && cancelUrl && !finished) {
+        this.cancelQueued(cancelUrl, fetchFn, apiKey);
+      }
+      throw err;
+    }
+  }
+
+  /** Best effort, not awaited by the caller: one cancel request with its own short deadline. */
+  private cancelQueued(cancelUrl: string, fetchFn: typeof fetch, apiKey: string): void {
+    void Promise.resolve()
+      .then(() =>
+        fetchFn(cancelUrl, {
+          method: "PUT",
+          headers: { Authorization: `Key ${apiKey}` },
+          signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
+        })
+      )
+      .then((res) => res.body?.cancel())
+      .catch(() => undefined);
   }
 
   // ---------------------------------------------------------------------------
@@ -286,23 +428,27 @@ export class FalProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Image-to-Video (video_gen) — default: fal-ai/kling-video/v1/standard/image-to-video
+  // 6. Image-to-Video (video_gen) — default: fal-ai/kling-video/v1/standard/image-to-video, through
+  //    the queue API. Input `prompt`, `image_url`, `tail_image_url`, `duration` "5" | "10",
+  //    `negative_prompt`, `cfg_scale`; output `video.url`; $0.045 per second of video.
   // ---------------------------------------------------------------------------
   public async generateVideo(options: GenerateVideoOptions): Promise<GenerateVideoResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "fal-ai/kling-video/v1/standard/image-to-video";
-    const durationSeconds = options.durationSeconds ?? 5;
+    const model = options.model ?? FAL_VIDEO_MODEL;
+    const durationSeconds = (options.durationSeconds ?? 5) >= 10 ? 10 : 5;
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       prompt: options.prompt ?? "cinematic camera trajectory, smooth motion",
       image_url: options.startImageUrl,
-      tail_image_url: options.endImageUrl,
-      duration: durationSeconds >= 10 ? "10" : "5",
+      duration: String(durationSeconds),
     };
+    if (options.endImageUrl) payload.tail_image_url = options.endImageUrl;
+    if (options.negativePrompt) payload.negative_prompt = options.negativePrompt;
+    if (options.cfgScale !== undefined) payload.cfg_scale = options.cfgScale;
 
-    const data = await this.callModel<{
+    const data = await this.callQueuedModel<{
       video?: { url: string };
     }>("video_gen", "Video generation", model, payload, fetchFn, apiKey);
 
@@ -312,7 +458,7 @@ export class FalProviderAdapter implements AIProviderAdapter {
     }
 
     const latencyMs = Math.round(performance.now() - startTime);
-    const estimatedUsd = 0.20;
+    const estimatedUsd = Math.round(FAL_VIDEO_USD_PER_SECOND * durationSeconds * 1000) / 1000;
 
     return {
       videoUrl,

@@ -118,8 +118,9 @@ model VideoTransition {
   includeFoley    Boolean    @default(false)
   foleyPrompt     String?
   directorJson    String
+  renderJson      String     @default("{}") // what was rendered: request key, source pictures, motion, provider, clip size
   videoUrl        String
-  status          String     @default("completed")
+  status          String     @default("completed") // "generating" | "completed" | "failed"
   createdAt       DateTime   @default(now())
 }
 

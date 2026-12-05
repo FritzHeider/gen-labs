@@ -32,7 +32,7 @@ describe("Provider request deadline (fix:image-provider-request-timeout)", () =>
   });
 
   describe("getProviderTimeoutMs", () => {
-    it("has a default per operation: 45 s for tile-sized work, 120 s for upscale and foley, 300 s for video", () => {
+    it("has a default per operation: 45 s for tile-sized work, 120 s for upscale and foley, 600 s for video", () => {
       expect(Object.fromEntries(OPERATIONS.map((op) => [op, getProviderTimeoutMs(op)]))).toEqual({
         tile_image: 45_000,
         tile_inpaint: 45_000,
@@ -40,7 +40,7 @@ describe("Provider request deadline (fix:image-provider-request-timeout)", () =>
         remove_bg: 45_000,
         upscale_4k: 120_000,
         foley_audio: 120_000,
-        video_gen: 300_000,
+        video_gen: 600_000,
       });
       expect(DEFAULT_PROVIDER_TIMEOUT_MS.tile_image).toBeLessThan(60_000);
     });
@@ -54,9 +54,9 @@ describe("Provider request deadline (fix:image-provider-request-timeout)", () =>
 
     it("lets the per-operation variable win over the global one, for that operation only", () => {
       process.env.AI_PROVIDER_TIMEOUT_MS = "5000";
-      process.env.AI_PROVIDER_TIMEOUT_MS_VIDEO_GEN = "600000";
+      process.env.AI_PROVIDER_TIMEOUT_MS_VIDEO_GEN = "900000";
       process.env.AI_PROVIDER_TIMEOUT_MS_UPSCALE_4K = "90000";
-      expect(getProviderTimeoutMs("video_gen")).toBe(600_000);
+      expect(getProviderTimeoutMs("video_gen")).toBe(900_000);
       expect(getProviderTimeoutMs("upscale_4k")).toBe(90_000);
       expect(getProviderTimeoutMs("tile_image")).toBe(5000);
     });

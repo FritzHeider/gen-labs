@@ -5,7 +5,8 @@ import { AIOperation, AIProviderName } from "./types";
 /**
  * Default deadline of one provider call, by operation. Tile-sized image work stays under the
  * circuit breaker's 60 s trial wait (`probeWaitTimeoutMs`), so calls waiting on a trial call get
- * its outcome; upscale, audio and video are allowed to run longer.
+ * its outcome; upscale, audio and video are allowed to run longer (a queued video render takes
+ * minutes).
  */
 export const DEFAULT_PROVIDER_TIMEOUT_MS: Record<AIOperation, number> = {
   tile_image: 45_000,
@@ -14,7 +15,7 @@ export const DEFAULT_PROVIDER_TIMEOUT_MS: Record<AIOperation, number> = {
   remove_bg: 45_000,
   upscale_4k: 120_000,
   foley_audio: 120_000,
-  video_gen: 300_000,
+  video_gen: 600_000,
 };
 
 /**

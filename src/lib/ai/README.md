@@ -11,10 +11,25 @@ must be known before the deadline, so the create request's `Prefer: wait` ends 5
 the deadline when that is shorter, never less than the API minimum of 1 s). Not covered, because no
 id is known: a create request not answered at all by the deadline (network stall), and a deadline
 under 2 s, where the 1 s minimum wait leaves no margin. Those are aborted without a cancel request. Defaults: 45 s for
-`tile_image`, `tile_inpaint`, `depth_map`, `remove_bg`; 120 s for `upscale_4k`, `foley_audio`; 300 s
-for `video_gen`. Override with `AI_PROVIDER_TIMEOUT_MS` (all operations) or
+`tile_image`, `tile_inpaint`, `depth_map`, `remove_bg`; 120 s for `upscale_4k`, `foley_audio`; 600 s
+for `video_gen` (a queued render). Override with `AI_PROVIDER_TIMEOUT_MS` (all operations) or
 `AI_PROVIDER_TIMEOUT_MS_<OPERATION>` (one, wins). A new adapter method must make its HTTP calls
 inside `withProviderDeadline` and pass the signal to `fetch`.
+
+## Video generation (`video_gen`)
+
+- Fal: `fal-ai/kling-video/v1/standard/image-to-video` through the **queue API** (`FAL_QUEUE_BASE_URL`,
+  default `https://queue.fal.run`), because a render takes minutes: submit, poll `status_url` every
+  `pollIntervalMs` (1 s) until `COMPLETED`, read `response_url`. All of it runs under the one
+  `video_gen` deadline; at the deadline a submitted request gets one `PUT cancel_url`. The status,
+  result and cancel URLs are only followed on the queue's own origin (the key is sent with them).
+  Payload: `prompt`, `image_url`, `tail_image_url` (end frame), `duration` `"5"` | `"10"`,
+  `negative_prompt`, `cfg_scale`. Price: $0.045 per second of video.
+- Replicate: `kwaivgi/kling-v2.1`, input `start_image`, `end_image`, `mode` (`pro` when an end image
+  is sent, `standard` otherwise), `prompt`, `negative_prompt`, `duration` 5 | 10.
+- The models render 5 or 10 s only; `GenerateVideoOptions.durationSeconds` under 10 is sent as 5.
+- Not confirmed against the services (no keys here): the Replicate field names and price (the model
+  page could not be read), the HTTP method of Fal's `cancel_url`, and `data:` URLs as picture inputs.
 
 ## LLM request deadline
 

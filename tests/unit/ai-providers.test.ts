@@ -541,9 +541,16 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
       expect(foleyRes.provider).toBe("fal");
       expect(dataUrlBytes(foleyRes.audioUrl).subarray(0, 4).toString("latin1")).toBe("RIFF");
 
-      expect(providerStub().requests.map((r) => [r.provider, r.status, r.authorized])).toEqual(
-        Array.from({ length: 7 }, () => ["fal", 200, true])
-      );
+      // Six synchronous calls, and the video through the queue API: submit, two status checks, result
+      const seen = providerStub().requests;
+      expect(seen.every((r) => r.provider === "fal" && r.authorized)).toBe(true);
+      expect(seen.filter((r) => !r.path.startsWith("/fal-queue/")).map((r) => r.status)).toEqual([200, 200, 200, 200, 200, 200]);
+      expect(seen.filter((r) => r.path.startsWith("/fal-queue/")).map((r) => [r.method, r.status])).toEqual([
+        ["POST", 200],
+        ["GET", 202],
+        ["GET", 200],
+        ["GET", 200],
+      ]);
     });
   });
 
@@ -887,6 +894,219 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
         provider: "replicate",
         model: "bria/remove-background",
       });
+    });
+  });
+
+  // =========================================================================
+  // Video adapters: Fal queue API and Replicate Kling 2.1 (task 6.1)
+  // =========================================================================
+  describe("Video generation adapters (task 6.1)", () => {
+    const image = async (colour: string) =>
+      `data:image/jpeg;base64,${(
+        await sharp({ create: { width: 320, height: 180, channels: 3, background: colour } }).jpeg().toBuffer()
+      ).toString("base64")}`;
+
+    afterEach(() => {
+      delete process.env.AI_PROVIDER_TIMEOUT_MS_VIDEO_GEN;
+    });
+
+    function falAdapter(): FalProviderAdapter {
+      Object.assign(process.env, providerStub().env());
+      const adapter = new FalProviderAdapter();
+      adapter.pollIntervalMs = 10;
+      return adapter;
+    }
+
+    /** A fetch that answers from a list and records what it was asked. */
+    function scriptedFetch(answers: Array<{ status?: number; body: unknown }>) {
+      const calls: Array<{ url: string; method: string; authorization: string | null; body: unknown }> = [];
+      const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const answer = answers[calls.length];
+        calls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          authorization: new Headers(init?.headers).get("authorization"),
+          body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        });
+        if (!answer) throw new Error("scriptedFetch: no answer left");
+        return new Response(JSON.stringify(answer.body), { status: answer.status ?? 200 });
+      }) as typeof fetch;
+      return { calls, fetchFn };
+    }
+
+    it("Fal: submits to the queue, polls the status, reads the result, and prices by the second", async () => {
+      const adapter = falAdapter();
+      const [start, end] = [await image("#cc2020"), await image("#2020cc")];
+      const res = await adapter.generateVideo({
+        startImageUrl: start,
+        endImageUrl: end,
+        prompt: "Camera pans left",
+        negativePrompt: "flicker",
+        cfgScale: 0.6,
+        durationSeconds: 5,
+      });
+      expect(res).toMatchObject({
+        provider: "fal",
+        model: "fal-ai/kling-video/v1/standard/image-to-video",
+        durationSeconds: 5,
+        estimatedUsd: 0.225,
+      });
+      expect(dataUrlBytes(res.videoUrl).subarray(4, 8).toString("latin1")).toBe("ftyp");
+
+      const requests = providerStub().requests;
+      expect(requests.map((r) => [r.method, r.status, r.authorized])).toEqual([
+        ["POST", 200, true],
+        ["GET", 202, true],
+        ["GET", 200, true],
+        ["GET", 200, true],
+      ]);
+      expect(requests[0].path).toBe("/fal-queue/fal-ai/kling-video/v1/standard/image-to-video");
+      expect(requests[1].path).toMatch(/^\/fal-queue\/fal-ai\/kling-video\/requests\/[a-z0-9]+\/status$/);
+      expect(requests[3].path).toMatch(/^\/fal-queue\/fal-ai\/kling-video\/requests\/[a-z0-9]+$/);
+      expect(Object.keys(requests[0].body as object).sort()).toEqual(
+        ["cfg_scale", "duration", "image_url", "negative_prompt", "prompt", "tail_image_url"].sort()
+      );
+      expect(providerStub().videoCalls[0]).toMatchObject({
+        prompt: "Camera pans left",
+        negativePrompt: "flicker",
+        cfgScale: 0.6,
+        duration: "5",
+        hasEndImage: true,
+      });
+
+      // No end image, 10 s: the optional fields are left out and the price doubles
+      const long = await adapter.generateVideo({ startImageUrl: start, durationSeconds: 10 });
+      expect(long).toMatchObject({ durationSeconds: 10, estimatedUsd: 0.45 });
+      const body = providerStub().requests[4].body as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["duration", "image_url", "prompt"]);
+      expect(body.duration).toBe("10");
+      // Anything under 10 s is a 5 s clip at the provider
+      expect((await adapter.generateVideo({ startImageUrl: start, durationSeconds: 3 })).durationSeconds).toBe(5);
+    });
+
+    it("Fal: a queue request that completes with an error, or whose result is not 200, fails with the provider's text", async () => {
+      const adapter = falAdapter();
+      providerStub().set({ videoQueueError: true });
+      await expect(adapter.generateVideo({ startImageUrl: await image("#808080") })).rejects.toThrow(
+        "[Fal.ai] Video generation failed in the queue: provider stub: the queued request failed"
+      );
+      // The result is not asked for after an error status
+      expect(providerStub().requests.map((r) => r.status)).toEqual([200, 202, 200]);
+
+      process.env.FAL_KEY = "k";
+      const queue = "https://queue.fal.run/fal-ai/kling-video/requests/abc";
+      const scripted = scriptedFetch([
+        { body: { request_id: "abc", status_url: `${queue}/status`, response_url: queue, cancel_url: `${queue}/cancel` } },
+        { body: { status: "COMPLETED" } },
+        { status: 422, body: { detail: "image too small" } },
+      ]);
+      delete process.env.FAL_QUEUE_BASE_URL;
+      const direct = new FalProviderAdapter(scripted.fetchFn);
+      direct.pollIntervalMs = 0;
+      await expect(direct.generateVideo({ startImageUrl: "https://example.com/a.jpg" })).rejects.toThrow(
+        '[Fal.ai] Video generation failed (422): {"detail":"image too small"}'
+      );
+      expect(scripted.calls.map((call) => [call.method, call.url, call.authorization])).toEqual([
+        ["POST", "https://queue.fal.run/fal-ai/kling-video/v1/standard/image-to-video", "Key k"],
+        ["GET", `${queue}/status`, "Key k"],
+        ["GET", queue, "Key k"],
+      ]);
+
+      // An unknown status ends the call instead of polling for ever
+      const odd = scriptedFetch([
+        { body: { request_id: "abc", status_url: `${queue}/status`, response_url: queue, cancel_url: `${queue}/cancel` } },
+        { body: { status: "LOST" } },
+      ]);
+      await expect(new FalProviderAdapter(odd.fetchFn).generateVideo({ startImageUrl: "https://example.com/a.jpg" })).rejects.toThrow(
+        'unexpected queue status "LOST"'
+      );
+    });
+
+    it("Fal: a status or result URL outside the queue's origin is refused and the key is not sent to it", async () => {
+      process.env.FAL_KEY = "k";
+      delete process.env.FAL_QUEUE_BASE_URL;
+      const good = "https://queue.fal.run/fal-ai/kling-video/requests/abc";
+      for (const urls of [
+        { status_url: "https://evil.example/requests/abc/status", response_url: good },
+        { status_url: `${good}/status`, response_url: "https://queue.fal.run.evil.example/requests/abc" },
+        { status_url: "http://queue.fal.run/fal-ai/kling-video/requests/abc/status", response_url: good },
+        { response_url: good },
+        { status_url: "not a url", response_url: good },
+      ]) {
+        const scripted = scriptedFetch([{ body: { request_id: "abc", ...urls } }]);
+        await expect(
+          new FalProviderAdapter(scripted.fetchFn).generateVideo({ startImageUrl: "https://example.com/a.jpg" })
+        ).rejects.toThrow("outside https://queue.fal.run; it is not followed");
+        expect(scripted.calls).toHaveLength(1);
+      }
+    });
+
+    it("Fal: at the deadline a queued request is cancelled; a submit that never answered leaves nothing to cancel", async () => {
+      const adapter = falAdapter();
+      process.env.AI_PROVIDER_TIMEOUT_MS_VIDEO_GEN = "400";
+      providerStub().set({ videoQueueHoldMs: 10_000 });
+      await expect(adapter.generateVideo({ startImageUrl: await image("#404040") })).rejects.toThrow(
+        "[Fal.ai] video_gen timed out after 400 ms"
+      );
+      await vi.waitFor(
+        () => {
+          const cancel = providerStub().requests.find((r) => r.method === "PUT");
+          expect(cancel?.path).toMatch(/^\/fal-queue\/fal-ai\/kling-video\/requests\/[a-z0-9]+\/cancel$/);
+          expect(cancel?.status).toBe(202);
+          expect(cancel?.authorized).toBe(true);
+        },
+        { timeout: 3000 }
+      );
+      // Only status checks happened in between: the result was never asked for
+      expect(providerStub().requests.filter((r) => r.method === "GET").every((r) => r.status === 202)).toBe(true);
+
+      providerStub().reset();
+      providerStub().delay({ provider: "fal", ms: 5000 });
+      await expect(adapter.generateVideo({ startImageUrl: await image("#404040") })).rejects.toThrow("timed out after 400 ms");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(providerStub().requests.map((r) => r.method)).toEqual(["POST"]);
+    });
+
+    it("Replicate: kling-v2.1 with pro mode and end_image for a keyframe pair, standard mode without an end image", async () => {
+      process.env.REPLICATE_API_TOKEN = "test-replicate-token";
+      const done = { id: "pred_video", status: "succeeded", output: "https://replicate.delivery/clip.mp4" };
+      const pair = scriptedFetch([{ status: 201, body: done }]);
+      const res = await new ReplicateProviderAdapter(pair.fetchFn).generateVideo({
+        startImageUrl: "https://example.com/a.jpg",
+        endImageUrl: "https://example.com/b.jpg",
+        prompt: "Camera tilts up",
+        negativePrompt: "flicker",
+        durationSeconds: 3,
+        cfgScale: 0.5,
+      });
+      expect(pair.calls[0].url).toMatch(/\/v1\/models\/kwaivgi\/kling-v2\.1\/predictions$/);
+      expect(pair.calls[0].body).toEqual({
+        input: {
+          start_image: "https://example.com/a.jpg",
+          end_image: "https://example.com/b.jpg",
+          prompt: "Camera tilts up",
+          negative_prompt: "flicker",
+          duration: 5,
+          mode: "pro",
+        },
+      });
+      expect(res).toMatchObject({
+        videoUrl: "https://replicate.delivery/clip.mp4",
+        provider: "replicate",
+        model: "kwaivgi/kling-v2.1",
+        durationSeconds: 5,
+        estimatedUsd: 0.45,
+      });
+
+      const single = scriptedFetch([{ status: 201, body: done }]);
+      const plain = await new ReplicateProviderAdapter(single.fetchFn).generateVideo({
+        startImageUrl: "https://example.com/a.jpg",
+        durationSeconds: 10,
+      });
+      expect(single.calls[0].body).toEqual({
+        input: { start_image: "https://example.com/a.jpg", prompt: "cinematic camera trajectory", duration: 10, mode: "standard" },
+      });
+      expect(plain.estimatedUsd).toBe(0.5);
     });
   });
 });

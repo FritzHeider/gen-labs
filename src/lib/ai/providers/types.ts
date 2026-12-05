@@ -159,9 +159,11 @@ export interface GenerateVideoOptions {
   startImageUrl: string;
   endImageUrl?: string;
   prompt?: string;
+  negativePrompt?: string;
+  /** Seconds asked of the model. Kling renders 5 or 10; anything under 10 is sent as 5. */
   durationSeconds?: number;
-  motionBucketId?: number;
-  fps?: number;
+  /** How closely the model follows the prompt, 0 to 1 (Fal Kling `cfg_scale`). */
+  cfgScale?: number;
   model?: string;
   projectId?: string | null;
   fetchFn?: typeof fetch;

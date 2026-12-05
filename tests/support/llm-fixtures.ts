@@ -1,4 +1,4 @@
-import type { GridDirectorOutput, StyleDna, UpscaleDirectorOutput } from "../../src/lib/ai/prompts";
+import type { GridDirectorOutput, StyleDna, UpscaleDirectorOutput, VideoDirectorOutput } from "../../src/lib/ai/prompts";
 
 /**
  * Canned director answers served by the provider stub (`provider-stub-server.ts`). They are valid
@@ -305,5 +305,32 @@ export function buildUpscaleDirectorFixture(userMessage: string): UpscaleDirecto
       face ? ", lifelike eye catchlights, natural pore definition" : ""
     }`,
     negative_prompt: "blurry, smudged, plastic skin, oversharpened halo, jpeg artifacts",
+  };
+}
+
+/** Marks a Video Director user message (written by `buildVideoDirectorPrompt`). */
+export const VIDEO_DIRECTOR_REQUEST_MARKER = "=== VIDEO TRANSITION & FOLEY DIRECTOR TASK ===";
+
+/**
+ * The Video Director's answer (Engine 3), built from the request: it repeats the two frame indexes
+ * and the duration the user message names. The trajectory is fixed (zoom in, tilt up) and the
+ * motion intensity is 9, above the range of most motion presets, so callers can be tested for
+ * clamping it.
+ */
+export function buildVideoDirectorFixture(userMessage: string): VideoDirectorOutput {
+  const start = Number(userMessage.match(/\[Start Frame A\] Frame (\d)/)?.[1] ?? 1);
+  const end = Number(userMessage.match(/\[End Frame B\] Frame (\d)/)?.[1] ?? 2);
+  const duration = Number(userMessage.match(/Target Clip Duration: (\d+(?:\.\d+)?) seconds/)?.[1] ?? 5);
+  return {
+    start_frame_index: start,
+    end_frame_index: end,
+    duration_seconds: duration,
+    camera_trajectory: { pan: "none", tilt: "up", zoom: "in", truck: "none", pedestal: "none", roll_deg: 0 },
+    motion_smoothness: "ease_in_out",
+    motion_intensity: 9,
+    transition_narrative: `Camera leaves frame ${start}, pushes in while tilting up and settles on the composition of frame ${end}.`,
+    video_prompt: `Cinematic 24fps film motion from keyframe ${start} to keyframe ${end}, fluid physical motion, photorealistic coherence`,
+    foley_audio_prompt: `Low room tone, soft cloth movement and distant wind as the view travels from frame ${start} to frame ${end}`,
+    negative_prompt: "jump cut, stutter, sudden morphing, glitch, frame flicker",
   };
 }
