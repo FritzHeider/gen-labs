@@ -1,4 +1,4 @@
-import type { GridDirectorOutput, StyleDna } from "../../src/lib/ai/prompts";
+import type { GridDirectorOutput, StyleDna, UpscaleDirectorOutput } from "../../src/lib/ai/prompts";
 
 /**
  * Canned director answers served by the provider stub (`provider-stub-server.ts`). They are valid
@@ -281,5 +281,29 @@ export function buildPinboardFixture(userMessage: string): GridDirectorOutput {
             generation_prompt: `Pinboard fill frame ${frame.frame_index} of "${concept}" around ${pinned} pinned frames: ${frame.generation_prompt}`,
           }
     ),
+  };
+}
+
+/**
+ * The Upscale Director's answer (Engine 2), built from the request: it repeats the tier and the
+ * face mode the user message names. With face enhancement on it answers a denoise strength of
+ * 0.15, below the 0.20 the engine's rules allow, so callers can be tested for clamping it.
+ */
+export function buildUpscaleDirectorFixture(userMessage: string): UpscaleDirectorOutput {
+  const tier = (userMessage.match(/Target Resolution Tier: (1K|2K|4K)/)?.[1] ?? "4K") as "1K" | "2K" | "4K";
+  const face = userMessage.includes("Face Enhancement Mode: ENABLED");
+  return {
+    target_resolution: tier,
+    upscale_factor: tier === "4K" ? 4 : 2,
+    denoise_strength: face ? 0.15 : 0.32,
+    controlnet_tile_weight: 0.95,
+    face_enhance: face,
+    texture_preservation_notes: face
+      ? "Preserve pore structure and iris detail; keep facial landmarks exactly in place"
+      : "Preserve global texture balance and edge separation",
+    enhanced_prompt: `Ultra-detailed ${tier} render, sharp focus, fine optical depth of field${
+      face ? ", lifelike eye catchlights, natural pore definition" : ""
+    }`,
+    negative_prompt: "blurry, smudged, plastic skin, oversharpened halo, jpeg artifacts",
   };
 }

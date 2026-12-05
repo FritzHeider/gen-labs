@@ -455,6 +455,52 @@ describe("Task 2.3: Multi-Provider AI Adapters & Circuit-Breaker Failover", () =
       expect(logs[0]).toMatchObject({ operation: "tile_image", provider: "fal", success: true });
     });
 
+    it("sends clarity-upscaler its own field names and real-esrgan its own", async () => {
+      Object.assign(process.env, providerStub().env());
+      const source = await sharp({ create: { width: 200, height: 100, channels: 3, background: "#336699" } }).png().toBuffer();
+      const imageUrl = `data:image/png;base64,${source.toString("base64")}`;
+
+      const viaFal = await executeTileUpscale({
+        imageUrl,
+        scaleFactor: 3,
+        faceEnhance: true,
+        prompt: "fine fabric weave",
+        negativePrompt: "blurry",
+        creativity: 0.3,
+        resemblance: 0.9,
+      });
+      expect(viaFal.provider).toBe("fal");
+      const falBody = providerStub().requests.find((r) => r.provider === "fal")?.body as Record<string, unknown>;
+      expect(falBody).toMatchObject({
+        upscale_factor: 3,
+        creativity: 0.3,
+        resemblance: 0.9,
+        prompt: "fine fabric weave",
+        negative_prompt: "blurry",
+        guidance_scale: 4,
+      });
+      // The model has neither field; `scale` would be ignored and the factor would silently be 2
+      expect(falBody).not.toHaveProperty("scale");
+      expect(falBody).not.toHaveProperty("face_enhance");
+      const falOut = await sharp(dataUrlBytes(viaFal.imageUrl)).metadata();
+      expect([falOut.width, falOut.height]).toEqual([600, 300]);
+
+      // Without strengths the model's own defaults apply: the fields are left out
+      await executeTileUpscale({ imageUrl, scaleFactor: 2 });
+      const plainBody = providerStub().requests.filter((r) => r.provider === "fal")[1].body as Record<string, unknown>;
+      expect(plainBody).not.toHaveProperty("creativity");
+      expect(plainBody).not.toHaveProperty("resemblance");
+
+      const viaReplicate = await executeTileUpscale({ imageUrl, scaleFactor: 4, faceEnhance: true, preferredProvider: "replicate" });
+      expect(viaReplicate.provider).toBe("replicate");
+      const replicateBody = providerStub().requests.find((r) => r.provider === "replicate" && r.method === "POST")?.body as {
+        input: Record<string, unknown>;
+      };
+      expect(replicateBody.input).toMatchObject({ scale: 4, face_enhance: true });
+      const replicateOut = await sharp(dataUrlBytes(viaReplicate.imageUrl)).metadata();
+      expect([replicateOut.width, replicateOut.height]).toEqual([800, 400]);
+    });
+
     it("runs all seven standalone helpers over HTTP and gets real media back", async () => {
       Object.assign(process.env, providerStub().env());
       const imgRes = await executeImageGeneration({ prompt: "Standalone Image Test", width: 640, height: 360 });

@@ -49,3 +49,7 @@ the picture repeats is up to the provider, and it does not repeat across a failo
 Replicate run different models. Fal reports the seed it used; the Replicate adapter returns the seed
 it was given, so a tile first rendered through Replicate without a seed has none stored.
 
+
+## Upscale request fields
+
+`upscaleTile` sends each model its own field names. Fal `fal-ai/clarity-upscaler`: `image_url`, `upscale_factor`, `prompt`, `negative_prompt`, `guidance_scale`, and `creativity` (denoise) / `resemblance` (ControlNet strength) when the caller sets them. The model has no face-restoration input, so `faceEnhance` is not sent to Fal. Replicate `nightmareai/real-esrgan`: `image`, `scale`, `face_enhance`; these names, and calling the model without a version id, are not confirmed against Replicate's schema.

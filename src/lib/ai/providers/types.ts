@@ -62,10 +62,15 @@ export interface UpscaleTileOptions {
   imageUrl: string;
   scaleFactor?: number;
   resolutionTier?: "1K" | "2K" | "4K";
+  /** Face restoration. Replicate real-esrgan has an input for it; Fal clarity-upscaler has none. */
   faceEnhance?: boolean;
   prompt?: string;
   negativePrompt?: string;
   guidanceScale?: number;
+  /** Denoise strength, 0 to 1: how much new detail the model may invent (Fal `creativity`). */
+  creativity?: number;
+  /** ControlNet tile strength, 0 to 1: how closely the result follows the source (Fal `resemblance`). */
+  resemblance?: number;
   model?: string;
   projectId?: string | null;
   fetchFn?: typeof fetch;

@@ -8,11 +8,13 @@ import {
   Brush,
   Camera,
   CheckCircle2,
+  Download,
   GitBranch,
   GripVertical,
   History,
   Layers,
   Loader2,
+  Maximize2,
   Redo2,
   RotateCcw,
   Undo2,
@@ -21,6 +23,8 @@ import { useGridHistoryStore } from "@/stores/grid-history-store";
 import MaskBrushPanel, { InpaintRequest } from "@/components/inpaint/MaskBrushPanel";
 import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
+import UpscalePanel from "./UpscalePanel";
+import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
@@ -136,6 +140,12 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** "16 / 9" → { width: 16, height: 9 }; anything unreadable is treated as 16:9. */
+function parseAspect(css: string): { width: number; height: number } {
+  const [width, height] = css.split("/").map((part) => Number(part.trim()));
+  return width > 0 && height > 0 ? { width, height } : { width: 16, height: 9 };
+}
+
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return (
@@ -182,6 +192,10 @@ export default function GridCanvas({
   const [branchFrameId, setBranchFrameId] = useState<string | null>(null);
   const [branchBusy, setBranchBusy] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
+  /** Frame id of the tile whose upscale / export panel is open. */
+  const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
+  /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
+  const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
   const [showingBefore, setShowingBefore] = useState<string[]>([]);
   const busyRef = useRef(false);
@@ -207,6 +221,26 @@ export default function GridCanvas({
     [onError]
   );
 
+  /** Reads which exports each frame has. A failure only leaves the badges out of date, so it is not shown. */
+  const loadUpscales = useCallback(async (forGridId: string) => {
+    try {
+      const res = await fetch(`/api/grids/${forGridId}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      const frames: unknown = json?.data?.frames;
+      if (useGridHistoryStore.getState().gridId !== forGridId || !Array.isArray(frames)) return;
+      const next: Record<string, UpscaleRowLike[]> = {};
+      for (const frame of frames as Array<{ id?: unknown; upscales?: unknown }>) {
+        if (typeof frame.id === "string" && Array.isArray(frame.upscales)) {
+          next[frame.id] = frame.upscales as UpscaleRowLike[];
+        }
+      }
+      setUpscalesByFrame(next);
+    } catch {
+      // Network failure: keep the badges as they are
+    }
+  }, []);
+
   // A different grid (or none) starts with empty undo/redo stacks
   useEffect(() => {
     useGridHistoryStore.getState().reset(gridId);
@@ -219,6 +253,8 @@ export default function GridCanvas({
     setInpaintError(null);
     setBranchFrameId(null);
     setBranchError(null);
+    setUpscaleFrameId(null);
+    setUpscalesByFrame({});
     setShowingBefore([]);
   }, [gridId]);
 
@@ -226,8 +262,9 @@ export default function GridCanvas({
   useEffect(() => {
     if (gridId && editable) {
       void loadHistory(gridId);
+      void loadUpscales(gridId);
     }
-  }, [gridId, editable, loadHistory]);
+  }, [gridId, editable, loadHistory, loadUpscales]);
 
   /** Sends one layout request and applies the layout the server answers with. */
   const requestLayout = useCallback(
@@ -343,14 +380,15 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
-  /** Opens one of the three tile panels (or closes it when it is open); the other two close. */
-  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch", frameId: string | null) => {
+  /** Opens one of the four tile panels (or closes it when it is open); the others close. */
+  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch" | "upscale", frameId: string | null) => {
     setRigError(null);
     setInpaintError(null);
     setBranchError(null);
     setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
     setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
     setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
+    setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
   }, []);
 
   /** Starts a new grid from one tile; an API error is shown in the panel and this grid stays. */
@@ -436,6 +474,15 @@ export default function GridCanvas({
       }
       return;
     }
+    // U on a focused tile opens "Upscale / Export"
+    if (event.key.toLowerCase() === "u" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id && slot.imageUrl) {
+        event.preventDefault();
+        togglePanel("upscale", slot.id);
+      }
+      return;
+    }
     if (!event.shiftKey) return;
     const column = (slotIndex - 1) % 3;
     let target: number | null = null;
@@ -452,6 +499,9 @@ export default function GridCanvas({
   const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
+  const upscaleSlot = upscaleFrameId ? slots.find((slot) => slot.id === upscaleFrameId) : undefined;
+  const zipClass =
+    "px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5";
 
   return (
     <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
@@ -497,6 +547,28 @@ export default function GridCanvas({
             <Redo2 className="w-3.5 h-3.5" />
             Redo
           </button>
+          {editable && gridId ? (
+            <a
+              href={`/api/grids/${encodeURIComponent(gridId)}/download-zip?include=best`}
+              download
+              title="Download all 9 pictures as a ZIP: the best upscale of each tile, else the tile"
+              data-testid="grid-download-zip"
+              className={`${zipClass} hover:bg-slate-700`}
+            >
+              <Download className="w-3.5 h-3.5" />
+              ZIP
+            </a>
+          ) : (
+            <span
+              aria-disabled="true"
+              title="Available once the grid is completed"
+              data-testid="grid-download-zip"
+              className={`${zipClass} opacity-40 cursor-not-allowed`}
+            >
+              <Download className="w-3.5 h-3.5" />
+              ZIP
+            </span>
+          )}
           {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
         </div>
       </div>
@@ -505,7 +577,8 @@ export default function GridCanvas({
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
           on a tile re-renders that tile alone; the brush button repaints a region you mask; the branch
-          button (or B on a focused tile) expands that frame into a new grid.
+          button (or B on a focused tile) expands that frame into a new grid; the upscale button (or U)
+          exports a 1K, 2K or 4K master of it.
         </p>
       )}
 
@@ -521,6 +594,9 @@ export default function GridCanvas({
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
+          const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
+          const bestUpscale =
+            slot.id && slot.imageUrl ? pickBestUpscale(upscalesByFrame[slot.id] ?? [], slot.imageUrl) : null;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -575,7 +651,9 @@ export default function GridCanvas({
                         ? "border-rose-400 ring-1 ring-rose-400/60"
                         : branchOpen
                           ? "border-emerald-400 ring-1 ring-emerald-400/60"
-                          : "border-slate-800 hover:border-indigo-500/50"
+                          : upscaleOpen
+                            ? "border-sky-400 ring-1 ring-sky-400/60"
+                            : "border-slate-800 hover:border-indigo-500/50"
               } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
               }`}
@@ -610,12 +688,13 @@ export default function GridCanvas({
                 </div>
               )}
 
-              <div className="relative z-10 flex items-center justify-between gap-1 text-[10px] text-white">
-                <span className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono flex items-center gap-1">
+              <div className="relative z-10 flex items-start justify-between gap-1 text-[10px] text-white">
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono flex items-center gap-1">
                   {editable && <GripVertical className="w-3 h-3 text-slate-400" />}
                   #{slot.frameIndex} {slot.gridCoordinate}
                 </span>
-                <span className="flex items-center gap-1">
+                {/* Wraps onto a second line when a tile shows all of its controls */}
+                <span className="flex flex-wrap items-center justify-end gap-1 min-w-0">
                   {editable && slot.id && slot.previousImageUrl && (
                     <button
                       type="button"
@@ -690,6 +769,23 @@ export default function GridCanvas({
                       <GitBranch className="w-3 h-3" />
                     </button>
                   )}
+                  {editable && slot.id && slot.imageUrl && (
+                    <button
+                      type="button"
+                      aria-label={`Upscale / Export: slot ${slot.frameIndex}`}
+                      aria-expanded={upscaleOpen}
+                      title="Upscale / Export (U)"
+                      data-testid={`grid-upscale-${slot.frameIndex}`}
+                      onClick={() => togglePanel("upscale", slot.id ?? null)}
+                      className={`rounded border p-0.5 cursor-pointer ${
+                        upscaleOpen
+                          ? "bg-sky-600 border-sky-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-sky-400"
+                      }`}
+                    >
+                      <Maximize2 className="w-3 h-3" />
+                    </button>
+                  )}
                   {editable && (
                     <select
                       aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
@@ -711,6 +807,15 @@ export default function GridCanvas({
                           </option>
                         ))}
                     </select>
+                  )}
+                  {bestUpscale && (
+                    <span
+                      title={`A ${bestUpscale.resolutionTier} export of this tile exists`}
+                      data-testid={`grid-upscale-badge-${slot.frameIndex}`}
+                      className="px-1 py-0.5 rounded bg-sky-600/90 border border-sky-300 font-mono font-semibold"
+                    >
+                      {bestUpscale.resolutionTier}
+                    </span>
                   )}
                   {slot.status === "completed" && (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
@@ -775,6 +880,18 @@ export default function GridCanvas({
             setBranchFrameId(null);
             setBranchError(null);
           }}
+        />
+      )}
+
+      {editable && upscaleSlot?.id && (
+        <UpscalePanel
+          key={`${upscaleSlot.id}:${upscaleSlot.imageUrl}`}
+          tile={{ id: upscaleSlot.id, frameIndex: upscaleSlot.frameIndex, shotType: upscaleSlot.shotType }}
+          aspect={parseAspect(tileAspectCss)}
+          onExported={() => {
+            if (gridId) void loadUpscales(gridId);
+          }}
+          onClose={() => setUpscaleFrameId(null)}
         />
       )}
 

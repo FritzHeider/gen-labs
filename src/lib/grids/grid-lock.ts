@@ -34,3 +34,12 @@ export async function withGridLock<T>(gridId: string, fn: () => Promise<T>): Pro
     }
   }
 }
+
+/**
+ * Runs `fn` while holding the export lock of one frame, so two identical upscale requests for the
+ * same frame run one after the other and the second finds the first one's result. It is a lock of
+ * its own: it does not wait for, or hold up, changes to the frame's grid.
+ */
+export function withFrameExportLock<T>(frameId: string, fn: () => Promise<T>): Promise<T> {
+  return withGridLock(`frame-export:${frameId}`, fn);
+}

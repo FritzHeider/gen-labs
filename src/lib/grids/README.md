@@ -77,3 +77,26 @@ stored and still reports `tile_started` / `tile_completed` for it, so each strea
 
 `GET /api/projects/{projectId}/grids` lists the project's grids newest first with their 9 tiles,
 `parentGridId`, `branchedFromSlot` and `childCount`.
+
+## Upscale exports (`frame-upscale.ts`, `upscale-plan.ts`)
+
+`POST /api/frames/{frameId}/upscale` with `{ resolutionTier: "1K" | "2K" | "4K", format?: "png" | "jpg" | "webp", faceEnhance?: boolean }` makes a high-resolution export of one tile. `GET` on the same path lists the frame's exports, newest first.
+
+- An export is a separate file and an `UpscaledAsset` row. The tile, its grid, the history and the contact sheet are not changed, and the grid's lock is not held. Requests for one frame run one after the other (`withFrameExportLock`).
+- Size: the long edge is 1920 / 2560 / 3840 px; the short edge follows the tile's own aspect ratio, rounded to an even number (16:9 gives 1920×1080, 2560×1440, 3840×2160).
+- A *render* is "this tile picture, this tier, this face setting". Its first request asks the Upscale Director (Engine 2) for prompts and strengths (denoise clamped to 0.20–0.45, ControlNet weight to 0.80–1.00), sends the tile to the upscale model with a whole factor of 1–4, scales the answer to the exact size and stores a lossless WebP master at `upscales/{frameId}/{renderId}/master.webp`.
+- Each format is encoded from the master in one pass with EXIF and XMP metadata (prompt, shot type, lens, focal length, aperture, azimuth, elevation, seed, tier, provider, model): PNG at 16 bits per channel, JPEG q95 4:4:4, WebP q95. The master itself is 8-bit, so the PNG's extra bits add no detail.
+- The same request again answers 200 with `reused: true`. Another format of a stored render answers 201 without calling a provider.
+- `stale`: an export is stale when the tile no longer shows the picture it was made from (regenerate, inpaint). Restoring the old picture from history makes it current again. Exports stay with their frame through a reorder.
+- Face restoration: Replicate's real-esrgan gets `face_enhance`. Fal's clarity-upscaler has no such input; there the setting acts only through the director's prompt and denoise strength.
+- Errors: 400 bad body, 404 unknown frame, 409 no picture or grid generating, 502 director or image providers failed, 503 nothing configured. A failed request leaves no file and no row.
+- Stale exports and their masters are never deleted; there is no DELETE route yet.
+
+## ZIP download (`grid-download.ts`)
+
+`GET /api/grids/{gridId}/download-zip?include=best|tiles|upscales` (default `best`) streams one archive.
+
+- `best`: per slot the best current upscale (highest tier, then PNG, WebP, JPEG, then newest), else the tile file. `tiles`: the 9 tile files. `upscales`: every current upscale.
+- Names: `{slot, 2 digits}_{shot type}_{tier or "tile"}[_face].{ext}`, plus `contact_sheet.webp` and `manifest.json` (grid id, prompt, aspect ratio, and per file: slot, frame id, source, tier, format, size, face flag, prompt).
+- Entries are stored uncompressed with `archiver` and read from storage one at a time. Every file is checked to exist before the first byte is sent, so a missing file is a 500 JSON answer, not a cut-off archive.
+- Errors: 400 unknown `include`, 404 unknown grid, 409 grid generating, no tile picture, or (`upscales`) no current upscale.

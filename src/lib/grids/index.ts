@@ -11,3 +11,6 @@ export * from "./http";
 export * from "./frame-regenerate";
 export * from "./frame-inpaint";
 export * from "./grid-branching";
+export * from "./upscale-plan";
+export * from "./frame-upscale";
+export * from "./grid-download";

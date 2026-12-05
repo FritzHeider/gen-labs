@@ -133,14 +133,18 @@ export class FalProviderAdapter implements AIProviderAdapter {
     const model = options.model ?? "fal-ai/clarity-upscaler";
     const scaleFactor = options.scaleFactor ?? 2;
 
-    const payload = {
+    // Field names as on the model's schema page: `upscale_factor`, `creativity` (denoise) and
+    // `resemblance` (ControlNet strength). The model has no face-restoration input, so
+    // `options.faceEnhance` is not sent; the caller expresses it through the prompt.
+    const payload: Record<string, unknown> = {
       image_url: options.imageUrl,
-      scale: scaleFactor,
+      upscale_factor: scaleFactor,
       prompt: options.prompt ?? "masterpiece, ultra-detailed, 8k resolution, photorealistic",
       negative_prompt: options.negativePrompt ?? "blurry, low quality, artifacts, noisy",
       guidance_scale: options.guidanceScale ?? 4.0,
-      face_enhance: options.faceEnhance ?? false,
     };
+    if (options.creativity !== undefined) payload.creativity = options.creativity;
+    if (options.resemblance !== undefined) payload.resemblance = options.resemblance;
 
     const data = await this.callModel<{
       image?: { url: string; width?: number; height?: number };

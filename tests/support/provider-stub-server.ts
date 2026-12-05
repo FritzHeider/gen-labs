@@ -13,6 +13,7 @@ import {
   REGENERATION_REQUEST_MARKER,
   STYLE_DNA_FIXTURE,
   buildBranchFixture,
+  buildUpscaleDirectorFixture,
   buildPinboardFixture,
   buildRegenerationFixture,
 } from "./llm-fixtures";
@@ -200,8 +201,9 @@ async function renderCutout(input: Buffer): Promise<Buffer> {
 
 async function renderUpscale(input: Buffer, scale: number): Promise<{ bytes: Buffer; width: number; height: number }> {
   const meta = await sharp(input).metadata();
-  const width = clampSize((meta.width ?? 512) * scale, 1024);
-  const height = clampSize((meta.height ?? 512) * scale, 1024);
+  // Source size × factor on both sides, as the upscale models answer (capped at 8192 per side)
+  const width = Math.min(8192, Math.round((meta.width ?? 512) * scale));
+  const height = Math.min(8192, Math.round((meta.height ?? 512) * scale));
   const bytes = await sharp(input).resize(width, height, { fit: "fill", kernel: "lanczos3" }).png().toBuffer();
   return { bytes, width, height };
 }
@@ -325,7 +327,7 @@ async function runMediaModel(
       return { kind, url: pngDataUrl(await renderTile(prompt, width, height, input.seed)), width, height };
     }
     case "upscale": {
-      const up = await renderUpscale(await sourceImage(input.image_url, prompt), Math.min(4, Math.max(1, num(input.scale, 2))));
+      const up = await renderUpscale(await sourceImage(input.image_url, prompt), Math.min(4, Math.max(1, num(input.upscale_factor, 2))));
       return { kind, url: pngDataUrl(up.bytes), width: up.width, height: up.height };
     }
     case "inpaint": {
@@ -377,7 +379,8 @@ function replicateInput(input: Record<string, unknown>): Record<string, unknown>
     seed: input.seed,
     image_url: input.image ?? input.start_image ?? input.image_url,
     mask_url: input.mask,
-    scale: input.scale,
+    // real-esrgan calls its factor `scale`; Fal's clarity-upscaler calls it `upscale_factor`
+    upscale_factor: input.scale,
     duration: input.duration,
     output_format: input.output_format,
   };
@@ -430,6 +433,7 @@ function llmFixtureFor(systemPrompt: string, userMessage: string): unknown {
     return GRID_DIRECTOR_FIXTURE;
   }
   if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
+  if (/Upscale Director/.test(systemPrompt)) return buildUpscaleDirectorFixture(userMessage);
   throw new StubHttpError(400, "provider stub: no fixture for this system prompt (add one in tests/support/llm-fixtures.ts)");
 }
 
