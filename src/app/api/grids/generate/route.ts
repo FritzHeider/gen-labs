@@ -24,8 +24,9 @@ import { AIProviderFailoverError } from "@/lib/ai/providers/types";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** Status for a failure of the AI layer: 503 not configured, 502 providers failed, otherwise 500. */
+/** Status for a failed plan: the request error's own status, 503 not configured, 502 providers failed, otherwise 500. */
 function aiFailureStatus(error: unknown): number {
+  if (error instanceof GridRequestError) return error.status;
   if (error instanceof AIProviderNotConfiguredError) return 503;
   if (error instanceof LlmProvidersFailedError || error instanceof AIProviderFailoverError) return 502;
   return 500;

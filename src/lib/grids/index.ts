@@ -10,3 +10,4 @@ export * from "./grid-history";
 export * from "./http";
 export * from "./frame-regenerate";
 export * from "./frame-inpaint";
+export * from "./grid-branching";

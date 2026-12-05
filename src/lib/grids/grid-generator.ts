@@ -7,6 +7,8 @@ import {
   buildGridDirectorPrompt,
   CustomPresetSlot,
   AssetLockerToken,
+  BranchSource,
+  PinboardContext,
 } from "@/lib/ai/prompts";
 import { generateStructuredCompletion, LlmProvider } from "@/lib/ai/llm-client";
 import { getAssetLockerItemById } from "@/lib/db/repositories/asset-locker-repository";
@@ -97,6 +99,38 @@ export async function resolveAssetLockerTokens(
   return tokens;
 }
 
+const DIRECTOR_IMAGE_MAX_SIDE = 1024;
+
+/**
+ * The picture as the LLM providers can read it. A stored `/media/...` picture is a relative URL no
+ * provider can fetch, so it is loaded, scaled to fit 1024 px and sent inline as a JPEG `data:` URL.
+ * `data:` and `https:` references are passed on unchanged.
+ * Throws GridRequestError 422 when the stored picture cannot be read or decoded.
+ */
+export async function prepareDirectorImage(
+  imageUrl: string | undefined,
+  loadOptions?: AssetLoadOptions
+): Promise<string | undefined> {
+  const url = imageUrl?.trim();
+  if (!url) return undefined;
+  if (!url.startsWith("/media/")) return url;
+  try {
+    const bytes = await loadAssetBytes(url, loadOptions);
+    const jpeg = await sharp(bytes)
+      .rotate()
+      .resize(DIRECTOR_IMAGE_MAX_SIDE, DIRECTOR_IMAGE_MAX_SIDE, { fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#000000" })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+  } catch (error: unknown) {
+    throw new GridRequestError(
+      422,
+      `Reference image "${url.slice(0, 200)}" could not be read (${error instanceof Error ? error.message : String(error)})`
+    );
+  }
+}
+
 export async function generateStructuredGridPlan(
   options: GenerateGridRequest,
   extra?: {
@@ -107,6 +141,16 @@ export async function generateStructuredGridPlan(
     customSlots?: CustomPresetSlot[];
     /** Tokens already resolved by the caller (skips the asset locker lookup). */
     assetTokens?: AssetLockerToken[];
+    /** Branched ideation: the parent frame this grid expands (adds the branch block to the prompt). */
+    branchSource?: BranchSource;
+    /** Pinboard grid: the fixed frames the director plans around (adds the pinboard block). */
+    pinboardContext?: PinboardContext;
+    /** Picture shown to the director when the grid itself has no reference image (pinboard). */
+    directorImageUrl?: string;
+    /** How stored pictures are loaded for the director (media store, fetch, host resolver). */
+    loadOptions?: AssetLoadOptions;
+    /** Name of the operation in the usage log. Default `grid_director_plan`. */
+    operation?: string;
   }
 ): Promise<GridPlanResult> {
   // 1. Resolve custom preset slots: a custom preset always drives the "custom" workflow
@@ -141,19 +185,25 @@ export async function generateStructuredGridPlan(
     asset_locker_tokens: assetTokens,
     color_lut: options.colorLut ?? "Natural",
     aspect_ratio: options.aspectRatio ?? "16:9",
+    branch_source: extra?.branchSource,
+    pinboard_context: extra?.pinboardContext,
   };
 
   const userPrompt = buildGridDirectorPrompt(directorRawInput);
+  const directorImage = await prepareDirectorImage(
+    options.referenceImageUrl || extra?.directorImageUrl,
+    extra?.loadOptions
+  );
 
   const completion = await generateStructuredCompletion<GridDirectorOutput>({
     systemPrompt: GRID_DIRECTOR_SYSTEM_PROMPT,
     userPrompt,
-    imageUrl: options.referenceImageUrl,
+    imageUrl: directorImage,
     schema: GridDirectorOutputSchema,
     schemaName: "GridDirectorOutput",
     preferredProvider: extra?.preferredProvider,
     projectId: options.projectId,
-    operation: "grid_director_plan",
+    operation: extra?.operation ?? "grid_director_plan",
     fetchFn: extra?.fetchFn,
     model: extra?.model,
   });
@@ -286,6 +336,10 @@ export async function markGridFailed(gridId: string, message: string): Promise<G
  * reference image), applies LUT grading, stores each tile as WebP at the grid's tile dimensions and
  * stitches the 3×3 master contact sheet, publishing progressive SSE events along the way.
  *
+ * A frame that already has a picture (the anchor of a branched grid, the picked frames of a pinboard
+ * grid) is kept exactly as stored: no provider call, no LUT grading, no re-encode, no row update. It
+ * still reports `tile_started` and `tile_completed`, so every stream carries 9 of each.
+ *
  * Every tile reports its own outcome (`tile_completed` or `tile_failed`); the grid ends with exactly
  * one terminal event: `grid_completed` (9/9 tiles and a stitched composite) or `grid_failed`.
  * Generation failures are reported through events, the DB status and the returned outcome; the
@@ -336,6 +390,29 @@ export async function startGridTileGeneration(
             gridCoordinate: frame.gridCoordinate,
             timestamp: Date.now(),
           });
+
+          if (frame.imageUrl) {
+            let storedTile: Buffer;
+            try {
+              storedTile = await loadAssetBytes(frame.imageUrl, loadOptions);
+              await sharp(storedTile).metadata();
+            } catch (error: unknown) {
+              throw new Error(`Stored picture of slot ${frameIndex} could not be read (${errorMessage(error)})`);
+            }
+            tileBuffersByIndex.set(frameIndex, storedTile);
+            gridStreamManager.publish(gridId, {
+              type: "tile_completed",
+              gridId,
+              frameIndex,
+              gridCoordinate: frame.gridCoordinate,
+              imageUrl: frame.imageUrl,
+              width: frame.width,
+              height: frame.height,
+              latencyMs: 0,
+              estimatedUsd: 0,
+            });
+            return;
+          }
 
           let workingTile: Buffer;
           let latencyMs = 0;

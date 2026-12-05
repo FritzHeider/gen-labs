@@ -11,6 +11,8 @@ import {
   Loader2,
   Download,
   Maximize2,
+  GitBranch,
+  CornerLeftUp,
 } from "lucide-react";
 import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
 import GridCanvas, {
@@ -18,6 +20,7 @@ import GridCanvas, {
   GridSlotState,
   slotsFromFrames,
 } from "@/components/canvas/GridCanvas";
+import PinboardPanel from "@/components/pinboard/PinboardPanel";
 
 interface CustomPresetOption {
   id: string;
@@ -32,6 +35,40 @@ interface PlannedFrame {
   focal_length_mm?: number;
   aperture?: string;
   director_note?: string;
+}
+
+/** A grid as `GET /api/grids/{id}` returns it (only the fields the page reads). */
+interface StoredGrid {
+  id: string;
+  userPrompt: string;
+  status: string;
+  aspectRatio: string;
+  compositeGridUrl: string | null;
+  branchedFromSlot: number | null;
+  frames: GridFrameDto[];
+  parentGrid: { id: string; userPrompt: string } | null;
+  childGrids: Array<{ id: string; userPrompt: string; branchedFromSlot: number | null; status: string }>;
+}
+
+/** Where the grid on the canvas sits in its branch tree. */
+interface GridLineage {
+  gridId: string;
+  parent: { id: string; userPrompt: string } | null;
+  branchedFromSlot: number | null;
+  children: Array<{ id: string; userPrompt: string; branchedFromSlot: number | null }>;
+}
+
+function lineageFromGrid(grid: StoredGrid): GridLineage {
+  return {
+    gridId: grid.id,
+    parent: grid.parentGrid ? { id: grid.parentGrid.id, userPrompt: grid.parentGrid.userPrompt } : null,
+    branchedFromSlot: grid.branchedFromSlot ?? null,
+    children: (Array.isArray(grid.childGrids) ? grid.childGrids : []).map((child) => ({
+      id: child.id,
+      userPrompt: child.userPrompt,
+      branchedFromSlot: child.branchedFromSlot ?? null,
+    })),
+  };
 }
 
 const WORKFLOW_PRESETS = [
@@ -144,7 +181,13 @@ export default function StudioHomePage() {
     }))
   );
 
+  const [lineage, setLineage] = useState<GridLineage | null>(null);
+  /** Counts finished generations; the pinboard reloads the project's grids when it changes. */
+  const [gridListVersion, setGridListVersion] = useState(0);
+
   const eventSourceRef = useRef<EventSource | null>(null);
+  /** The grid on the canvas, readable from callbacks that outlive a render. */
+  const activeGridRef = useRef<string | null>(null);
 
   // Load the studio project and the saved custom workflow presets
   useEffect(() => {
@@ -190,95 +233,34 @@ export default function StudioHomePage() {
     };
   }, []);
 
-  const handleStartGeneration = async () => {
-    if (!userPrompt.trim() && !referenceImageUrl.trim()) {
-      setErrorMessage("Please enter a prompt or reference image URL");
-      return;
+  const markUnfinishedSlotsIdle = useCallback(() => {
+    setSlots((prev) => prev.map((s) => (s.status === "generating" ? { ...s, status: "idle" } : s)));
+  }, []);
+
+  /** Loads a grid's parent and branch children for the lineage bar. */
+  const loadLineage = useCallback(async (gridId: string) => {
+    const res = await fetch(`/api/grids/${gridId}`);
+    if (!res.ok) {
+      throw new Error(await readApiError(res, "Could not load the grid"));
     }
+    const json = await res.json();
+    if (activeGridRef.current === gridId) {
+      setLineage(lineageFromGrid(json.data));
+    }
+    return json.data as StoredGrid;
+  }, []);
 
-    eventSourceRef.current?.close();
-    eventSourceRef.current = null;
-
-    setIsGenerating(true);
-    setErrorMessage(null);
-    setCompositeUrl(null);
-    setActiveGridId(null);
-    setGridAspectRatio(aspectRatio);
-    setGenerationStatus("Consulting AI Director & Planning 3×3 Grid...");
-
-    // Reset slots to generating state
-    setSlots((prev) =>
-      prev.map((s) => ({
-        frameIndex: s.frameIndex,
-        gridCoordinate: s.gridCoordinate,
-        status: "generating",
-      }))
-    );
-
-    const markUnfinishedSlotsIdle = () =>
-      setSlots((prev) =>
-        prev.map((s) => (s.status === "generating" ? { ...s, status: "idle" } : s))
-      );
-
-    try {
-      let activeProjectId = projectId;
-      if (!activeProjectId) {
-        activeProjectId = await ensureProjectId();
-        setProjectId(activeProjectId);
-      }
-
-      const isCustomPreset = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
-      const payload = {
-        projectId: activeProjectId,
-        userPrompt: userPrompt.trim(),
-        referenceImageUrl: referenceImageUrl.trim() || undefined,
-        anchorSlot,
-        workflowPreset: isCustomPreset ? "custom" : workflowPreset,
-        customPresetId: isCustomPreset
-          ? workflowPreset.slice(CUSTOM_PRESET_PREFIX.length)
-          : undefined,
-        aspectRatio,
-        colorLut,
-        assetLockerTokens: assetSelection.length > 0 ? assetSelection : undefined,
-      };
-
-      const res = await fetch("/api/grids/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        throw new Error(await readApiError(res, "Failed to start grid generation"));
-      }
-
-      const data = await res.json();
-      const gridId: string = data.gridId;
-      setActiveGridId(gridId);
-      setGenerationStatus("Director plan locked. Generating 9 tiles concurrently...");
-
-      // Update slot metadata from plan
-      if (data.plan && Array.isArray(data.plan.frames)) {
-        const plannedFrames: PlannedFrame[] = data.plan.frames;
-        setSlots((prev) =>
-          prev.map((s) => {
-            const planned = plannedFrames.find((f) => f.frame_index === s.frameIndex);
-            if (!planned) return s;
-            return {
-              ...s,
-              shotType: planned.shot_type,
-              lensAndCamera: planned.lens_and_camera,
-              focalLengthMm: planned.focal_length_mm,
-              aperture: planned.aperture,
-              directorNote: planned.director_note,
-            };
-          })
-        );
-      }
-
-      // Connect to Server-Sent Events stream
-      const sse = new EventSource(data.streamUrl || `/api/grids/${gridId}/stream`);
+  /**
+   * Follows a generating grid over its SSE stream until its terminal event. Used by generate,
+   * branch, pinboard and by opening a grid that is still generating; the stream replays what
+   * already happened, so joining late shows the same picture.
+   */
+  const followGridStream = useCallback(
+    (gridId: string, streamUrl: string) => {
+      eventSourceRef.current?.close();
+      const sse = new EventSource(streamUrl);
       eventSourceRef.current = sse;
+      setIsGenerating(true);
       let finished = false;
 
       const finish = () => {
@@ -288,6 +270,7 @@ export default function StudioHomePage() {
           eventSourceRef.current = null;
         }
         setIsGenerating(false);
+        setGridListVersion((version) => version + 1);
       };
 
       // Parses one SSE payload; a malformed payload is a real fault and ends the stream visibly.
@@ -352,22 +335,19 @@ export default function StudioHomePage() {
         setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
         finish();
         // Load the stored frames: their ids are what reorder, undo/redo and restore work with
-        (async () => {
-          const gridRes = await fetch(`/api/grids/${gridId}`);
-          if (!gridRes.ok) {
-            throw new Error(await readApiError(gridRes, "Could not load the finished grid"));
-          }
-          const gridJson = await gridRes.json();
-          const frames: GridFrameDto[] = Array.isArray(gridJson.data?.frames) ? gridJson.data.frames : [];
-          if (frames.length === 9 && eventSourceRef.current === null) {
-            setSlots(slotsFromFrames(frames));
-            if (typeof gridJson.data.compositeGridUrl === "string") {
-              setCompositeUrl(gridJson.data.compositeGridUrl);
+        loadLineage(gridId)
+          .then((grid) => {
+            const frames: GridFrameDto[] = Array.isArray(grid?.frames) ? grid.frames : [];
+            if (frames.length === 9 && eventSourceRef.current === null && activeGridRef.current === gridId) {
+              setSlots(slotsFromFrames(frames));
+              if (typeof grid.compositeGridUrl === "string") {
+                setCompositeUrl(grid.compositeGridUrl);
+              }
             }
-          }
-        })().catch((err: unknown) => {
-          setErrorMessage(`Tile reordering is unavailable: ${describeError(err)}`);
-        });
+          })
+          .catch((err: unknown) => {
+            setErrorMessage(`Tile reordering is unavailable: ${describeError(err)}`);
+          });
       });
 
       handle("grid_failed", (event) => {
@@ -397,6 +377,161 @@ export default function StudioHomePage() {
           setGenerationStatus("Stream interrupted, reconnecting...");
         }
       };
+    },
+    [loadLineage, markUnfinishedSlotsIdle]
+  );
+
+  /** Puts a grid that was just started (generate, branch or pinboard) on the canvas and follows it. */
+  const showStartedGrid = useCallback(
+    (started: {
+      gridId: string;
+      streamUrl?: string;
+      aspectRatio: string;
+      plannedFrames?: PlannedFrame[];
+      status: string;
+    }) => {
+      activeGridRef.current = started.gridId;
+      setActiveGridId(started.gridId);
+      setLineage(null);
+      setErrorMessage(null);
+      setCompositeUrl(null);
+      setGridAspectRatio(started.aspectRatio);
+      setGenerationStatus(started.status);
+      setSlots(
+        Array.from({ length: 9 }, (_, i) => {
+          const planned = started.plannedFrames?.find((f) => f.frame_index === i + 1);
+          return {
+            frameIndex: i + 1,
+            gridCoordinate: DEFAULT_COORDINATES[i],
+            status: "generating" as const,
+            shotType: planned?.shot_type,
+            lensAndCamera: planned?.lens_and_camera,
+            focalLengthMm: planned?.focal_length_mm,
+            aperture: planned?.aperture,
+            directorNote: planned?.director_note,
+          };
+        })
+      );
+      followGridStream(started.gridId, started.streamUrl || `/api/grids/${started.gridId}/stream`);
+      loadLineage(started.gridId).catch(() => {
+        // The lineage bar is loaded again when the grid completes
+      });
+    },
+    [followGridStream, loadLineage]
+  );
+
+  /** Opens a stored grid on the canvas; a grid that is still generating is followed over its stream. */
+  const openGrid = useCallback(
+    async (gridId: string) => {
+      setErrorMessage(null);
+      try {
+        const res = await fetch(`/api/grids/${gridId}`);
+        if (!res.ok) {
+          throw new Error(await readApiError(res, "Could not open the grid"));
+        }
+        const grid = (await res.json()).data as StoredGrid;
+        eventSourceRef.current?.close();
+        eventSourceRef.current = null;
+        setIsGenerating(false);
+        activeGridRef.current = grid.id;
+        setActiveGridId(grid.id);
+        setLineage(lineageFromGrid(grid));
+        setGridAspectRatio(grid.aspectRatio);
+        setCompositeUrl(grid.compositeGridUrl ?? null);
+        const frames = Array.isArray(grid.frames) ? grid.frames : [];
+        const stored = slotsFromFrames(frames);
+        setSlots(
+          Array.from({ length: 9 }, (_, i) => {
+            const slot = stored.find((candidate) => candidate.frameIndex === i + 1);
+            if (!slot) {
+              return { frameIndex: i + 1, gridCoordinate: DEFAULT_COORDINATES[i], status: "idle" as const };
+            }
+            if (slot.imageUrl) return slot;
+            return { ...slot, imageUrl: undefined, status: grid.status === "generating" ? ("generating" as const) : ("idle" as const) };
+          })
+        );
+        if (grid.status === "generating") {
+          setGenerationStatus("Grid is generating...");
+          followGridStream(grid.id, `/api/grids/${grid.id}/stream`);
+        } else if (grid.status === "completed") {
+          setGenerationStatus(`Opened grid #${grid.id.slice(-8)}`);
+        } else {
+          setGenerationStatus(`Opened grid #${grid.id.slice(-8)} (${grid.status})`);
+        }
+      } catch (err: unknown) {
+        setErrorMessage(describeError(err));
+      }
+    },
+    [followGridStream]
+  );
+
+  const handleStartGeneration = async () => {
+    if (!userPrompt.trim() && !referenceImageUrl.trim()) {
+      setErrorMessage("Please enter a prompt or reference image URL");
+      return;
+    }
+
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+
+    setIsGenerating(true);
+    setErrorMessage(null);
+    setCompositeUrl(null);
+    activeGridRef.current = null;
+    setActiveGridId(null);
+    setLineage(null);
+    setGridAspectRatio(aspectRatio);
+    setGenerationStatus("Consulting AI Director & Planning 3×3 Grid...");
+
+    // Reset slots to generating state
+    setSlots((prev) =>
+      prev.map((s) => ({
+        frameIndex: s.frameIndex,
+        gridCoordinate: s.gridCoordinate,
+        status: "generating",
+      }))
+    );
+
+    try {
+      let activeProjectId = projectId;
+      if (!activeProjectId) {
+        activeProjectId = await ensureProjectId();
+        setProjectId(activeProjectId);
+      }
+
+      const isCustomPreset = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
+      const payload = {
+        projectId: activeProjectId,
+        userPrompt: userPrompt.trim(),
+        referenceImageUrl: referenceImageUrl.trim() || undefined,
+        anchorSlot,
+        workflowPreset: isCustomPreset ? "custom" : workflowPreset,
+        customPresetId: isCustomPreset
+          ? workflowPreset.slice(CUSTOM_PRESET_PREFIX.length)
+          : undefined,
+        aspectRatio,
+        colorLut,
+        assetLockerTokens: assetSelection.length > 0 ? assetSelection : undefined,
+      };
+
+      const res = await fetch("/api/grids/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        throw new Error(await readApiError(res, "Failed to start grid generation"));
+      }
+
+      const data = await res.json();
+      showStartedGrid({
+        gridId: data.gridId,
+        streamUrl: data.streamUrl,
+        aspectRatio,
+        plannedFrames: Array.isArray(data.plan?.frames) ? data.plan.frames : undefined,
+        status: "Director plan locked. Generating 9 tiles concurrently...",
+      });
     } catch (err: unknown) {
       setErrorMessage(describeError(err));
       setIsGenerating(false);
@@ -404,6 +539,65 @@ export default function StudioHomePage() {
       markUnfinishedSlotsIdle();
     }
   };
+
+  /**
+   * "Expand from This Frame": asks the API for a child grid and, once it is planned, shows it. A
+   * refusal rejects with the API's text (shown in the branch panel) and the current grid stays.
+   */
+  const handleBranch = useCallback(
+    async (
+      slot: GridSlotState,
+      request: { userPrompt?: string; anchorSlot: number; expectedFrameId: string }
+    ) => {
+      const parentGridId = activeGridRef.current;
+      if (!parentGridId) {
+        throw new Error("No grid is open");
+      }
+      const res = await fetch(`/api/grids/${parentGridId}/frames/${slot.frameIndex}/branch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      if (!res.ok) {
+        throw new Error(await readApiError(res, "Could not branch from this frame"));
+      }
+      const data = await res.json();
+      showStartedGrid({
+        gridId: data.gridId,
+        streamUrl: data.streamUrl,
+        aspectRatio: data.aspectRatio,
+        plannedFrames: Array.isArray(data.plan?.frames) ? data.plan.frames : undefined,
+        status: `Branched from slot ${slot.frameIndex}. Generating 8 new angles...`,
+      });
+    },
+    [showStartedGrid]
+  );
+
+  /** Builds a Best-Of grid from pinned frames and shows it. Rejects with the API's error text. */
+  const handleCreatePinboard = useCallback(
+    async (request: { sourceFrameIds: string[]; title?: string }) => {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/pinboard-grid`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      if (!res.ok) {
+        throw new Error(await readApiError(res, "Could not create the Best-Of grid"));
+      }
+      const data = await res.json();
+      const filled: number[] = Array.isArray(data.filledSlots) ? data.filledSlots : [];
+      showStartedGrid({
+        gridId: data.gridId,
+        streamUrl: data.streamUrl,
+        aspectRatio: data.aspectRatio,
+        status:
+          filled.length > 0
+            ? `Best-Of grid started. Generating ${filled.length} new tile${filled.length === 1 ? "" : "s"}...`
+            : "Best-Of grid started. Stitching the contact sheet...",
+      });
+    },
+    [projectId, showStartedGrid]
+  );
 
   const handleLayoutChange = useCallback(
     (layout: { slots: GridSlotState[]; compositeGridUrl: string }) => {
@@ -418,6 +612,8 @@ export default function StudioHomePage() {
     activeGridId !== null &&
     slots.length === 9 &&
     slots.every((slot) => Boolean(slot.id) && Boolean(slot.imageUrl));
+
+  const shownLineage = lineage && lineage.gridId === activeGridId ? lineage : null;
 
   const tileAspectCss =
     ASPECT_RATIOS.find((a) => a.id === gridAspectRatio)?.css ?? "16 / 9";
@@ -612,6 +808,54 @@ export default function StudioHomePage() {
 
         {/* Right Column: Progressive 3×3 Canvas & Contact Sheet */}
         <div className="lg:col-span-8 space-y-6">
+          {/* Branch lineage of the grid on the canvas */}
+          {shownLineage && (shownLineage.parent || shownLineage.children.length > 0) && (
+            <nav
+              aria-label="Grid lineage"
+              data-testid="grid-lineage"
+              className="bg-slate-900/80 rounded-xl border border-emerald-500/20 px-4 py-3 flex items-center gap-x-4 gap-y-2 flex-wrap text-xs text-slate-300"
+            >
+              <GitBranch className="w-4 h-4 text-emerald-400 shrink-0" />
+              {shownLineage.parent && (
+                <span className="flex items-center gap-2 min-w-0">
+                  <span className="truncate max-w-xs" title={shownLineage.parent.userPrompt}>
+                    Branched from slot {shownLineage.branchedFromSlot ?? "?"} of “{shownLineage.parent.userPrompt}”
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void openGrid(shownLineage.parent!.id)}
+                    disabled={isGenerating}
+                    data-testid="grid-open-parent"
+                    className="shrink-0 px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 flex items-center gap-1 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <CornerLeftUp className="w-3 h-3" />
+                    Open parent
+                  </button>
+                </span>
+              )}
+              {shownLineage.children.length > 0 && (
+                <span className="flex items-center gap-2 flex-wrap">
+                  <span className="text-slate-400">
+                    {shownLineage.children.length} branch{shownLineage.children.length === 1 ? "" : "es"}:
+                  </span>
+                  {shownLineage.children.map((child) => (
+                    <button
+                      key={child.id}
+                      type="button"
+                      onClick={() => void openGrid(child.id)}
+                      disabled={isGenerating}
+                      title={child.userPrompt}
+                      data-testid={`grid-open-child-${child.id}`}
+                      className="px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      slot {child.branchedFromSlot ?? "?"} → #{child.id.slice(-8)}
+                    </button>
+                  ))}
+                </span>
+              )}
+            </nav>
+          )}
+
           {/* 3×3 Grid Tiles Canvas */}
           <GridCanvas
             gridId={activeGridId}
@@ -620,6 +864,7 @@ export default function StudioHomePage() {
             editable={gridEditable}
             onLayoutChange={handleLayoutChange}
             onError={setErrorMessage}
+            onBranch={handleBranch}
           />
 
           {/* Stitched Master Contact Sheet */}
@@ -649,6 +894,18 @@ export default function StudioHomePage() {
                 />
               </div>
             </div>
+          )}
+
+          {/* Project grids & Best-Of pinboard */}
+          {projectId && (
+            <PinboardPanel
+              projectId={projectId}
+              activeGridId={activeGridId}
+              refreshKey={gridListVersion}
+              disabled={isGenerating}
+              onOpenGrid={(gridId) => void openGrid(gridId)}
+              onCreate={handleCreatePinboard}
+            />
           )}
         </div>
       </main>

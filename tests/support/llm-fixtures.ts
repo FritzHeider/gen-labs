@@ -237,3 +237,49 @@ export function buildRegenerationFixture(userMessage: string): GridDirectorOutpu
     ],
   };
 }
+
+/** Marks a Grid Director user message of a branched grid (written by `buildGridDirectorPrompt`). */
+export const BRANCH_REQUEST_MARKER = "SPECIAL MODE: BRANCHED IDEATION";
+/** Marks a Grid Director user message of a pinboard grid. */
+export const PINBOARD_REQUEST_MARKER = "SPECIAL MODE: PINBOARD BEST-OF GRID";
+
+/**
+ * The director's answer to a branch request: 9 frames whose prompts name the mode, the source frame
+ * and the concept, so a child grid's tiles differ from its parent's and from another branch's.
+ */
+export function buildBranchFixture(userMessage: string): GridDirectorOutput {
+  const sourceSlot = userMessage.match(/This grid expands Frame (\d)/)?.[1] ?? "?";
+  const sourceShot = userMessage.match(/Source Frame Definition:\n {2}shot_type: (.*)/)?.[1] ?? "source shot";
+  const concept = userMessage.match(/User Concept \/ Prompt: "([^"]*)"/)?.[1] ?? "";
+  return {
+    global_style_anchor: GRID_DIRECTOR_FIXTURE.global_style_anchor,
+    frames: GRID_DIRECTOR_FIXTURE.frames.map((frame) => ({
+      ...frame,
+      shot_type: `Branch: ${frame.shot_type}`,
+      director_note: `Deeper angle of frame ${sourceSlot} (${sourceShot}).`,
+      generation_prompt: `Branched ideation from frame ${sourceSlot} (${sourceShot}), angle ${frame.frame_index}, concept "${concept}": ${frame.generation_prompt}`,
+    })),
+  };
+}
+
+/** The director's answer to a pinboard request: 9 frames, the open ones written for the pinboard. */
+export function buildPinboardFixture(userMessage: string): GridDirectorOutput {
+  const pinned = Number(userMessage.match(/Pinned frames: (\d)/)?.[1] ?? 0);
+  const concept = userMessage.match(/User Concept \/ Prompt: "([^"]*)"/)?.[1] ?? "";
+  return {
+    global_style_anchor: {
+      ...GRID_DIRECTOR_FIXTURE.global_style_anchor,
+      subject_dna: `Unified pinboard subject. ${GRID_DIRECTOR_FIXTURE.global_style_anchor.subject_dna}`,
+    },
+    frames: GRID_DIRECTOR_FIXTURE.frames.map((frame) =>
+      frame.frame_index <= pinned
+        ? frame
+        : {
+            ...frame,
+            shot_type: `Pinboard fill: ${frame.shot_type}`,
+            director_note: `Complements the ${pinned} pinned frames.`,
+            generation_prompt: `Pinboard fill frame ${frame.frame_index} of "${concept}" around ${pinned} pinned frames: ${frame.generation_prompt}`,
+          }
+    ),
+  };
+}

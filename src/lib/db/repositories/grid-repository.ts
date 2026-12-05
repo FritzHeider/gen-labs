@@ -221,6 +221,21 @@ export async function branchGrid(
   });
 }
 
+export async function updateGridReferenceImage(id: string, referenceImageUrl: string | null) {
+  return prisma.gridGeneration.update({
+    where: { id },
+    data: { referenceImageUrl },
+  });
+}
+
+/** Frames by id, each with the grid it belongs to. Unknown ids are simply absent from the result. */
+export async function getFramesWithGridByIds(frameIds: string[]) {
+  return prisma.gridFrame.findMany({
+    where: { id: { in: frameIds } },
+    include: { grid: true },
+  });
+}
+
 export async function deleteGrid(id: string) {
   return prisma.gridGeneration.delete({
     where: { id },

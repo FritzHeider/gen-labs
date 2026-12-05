@@ -41,6 +41,10 @@ declare module "lucide-react" {
   export const History: LucideIcon;
   export const RotateCcw: LucideIcon;
   export const X: LucideIcon;
+  export const GitBranch: LucideIcon;
+  export const Pin: LucideIcon;
+  export const FolderOpen: LucideIcon;
+  export const CornerLeftUp: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

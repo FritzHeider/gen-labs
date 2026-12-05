@@ -8,8 +8,12 @@ import path from "node:path";
 import sharp from "sharp";
 import {
   GRID_DIRECTOR_FIXTURE,
+  BRANCH_REQUEST_MARKER,
+  PINBOARD_REQUEST_MARKER,
   REGENERATION_REQUEST_MARKER,
   STYLE_DNA_FIXTURE,
+  buildBranchFixture,
+  buildPinboardFixture,
   buildRegenerationFixture,
 } from "./llm-fixtures";
 
@@ -38,11 +42,24 @@ export interface StubRequestRecord {
   body: unknown;
   /** OpenAI and Anthropic requests: the full text of the user message (`body` is shortened). */
   userMessage?: string;
+  /** OpenAI and Anthropic requests: the picture sent with the user message, when there is one. */
+  userImage?: StubUserImage;
   /** When the request arrived and when its response was complete, in ms on the stub's own monotonic clock. */
   receivedAtMs: number;
   finishedAtMs: number | null;
   /** True when the client dropped the connection before the response was complete (e.g. an aborted request). */
   closedByClient: boolean;
+}
+
+/** The picture of an LLM request: an inline one is decoded, a remote one is named by its URL. */
+export interface StubUserImage {
+  kind: "data" | "url";
+  /** The URL of a remote picture (never fetched by the stub). */
+  url?: string;
+  mediaType?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface StubFailureRule {
@@ -377,11 +394,40 @@ function messageText(content: unknown): string {
     .join("\n");
 }
 
+/** The first picture among the parts of a chat message (OpenAI `image_url` or Anthropic `image`). */
+async function messageImage(content: unknown): Promise<StubUserImage | undefined> {
+  if (!Array.isArray(content)) return undefined;
+  for (const part of content as Array<Record<string, unknown>>) {
+    let url: string | undefined;
+    if (part?.type === "image_url") {
+      url = str((part.image_url as { url?: unknown } | undefined)?.url) || undefined;
+    } else if (part?.type === "image") {
+      const source = (part.source ?? {}) as { type?: unknown; url?: unknown; media_type?: unknown; data?: unknown };
+      url =
+        source.type === "base64"
+          ? `data:${str(source.media_type)};base64,${str(source.data)}`
+          : str(source.url) || undefined;
+    }
+    if (!url) continue;
+    const inline = url.match(/^data:([^;,]+);base64,(.+)$/s);
+    if (!inline) return { kind: "url", url };
+    const bytes = Buffer.from(inline[2], "base64");
+    try {
+      const meta = await sharp(bytes).metadata();
+      return { kind: "data", mediaType: inline[1], bytes: bytes.length, width: meta.width, height: meta.height };
+    } catch {
+      return { kind: "data", mediaType: inline[1], bytes: bytes.length };
+    }
+  }
+  return undefined;
+}
+
 function llmFixtureFor(systemPrompt: string, userMessage: string): unknown {
   if (/Core Visual Director/.test(systemPrompt)) {
-    return userMessage.includes(REGENERATION_REQUEST_MARKER)
-      ? buildRegenerationFixture(userMessage)
-      : GRID_DIRECTOR_FIXTURE;
+    if (userMessage.includes(REGENERATION_REQUEST_MARKER)) return buildRegenerationFixture(userMessage);
+    if (userMessage.includes(BRANCH_REQUEST_MARKER)) return buildBranchFixture(userMessage);
+    if (userMessage.includes(PINBOARD_REQUEST_MARKER)) return buildPinboardFixture(userMessage);
+    return GRID_DIRECTOR_FIXTURE;
   }
   if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
   throw new StubHttpError(400, "provider stub: no fixture for this system prompt (add one in tests/support/llm-fixtures.ts)");
@@ -560,6 +606,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       const system = messages.find((message) => message.role === "system");
       const user = [...messages].reverse().find((message) => message.role === "user");
       record.userMessage = messageText(user?.content);
+      record.userImage = await messageImage(user?.content);
       const fixture = llmFixtureFor(str(system?.content), record.userMessage);
       return send(res, 200, {
         id: `chatcmpl-${randomUUID()}`,
@@ -575,6 +622,7 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       const anthropicMessages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : [];
       const lastUser = [...anthropicMessages].reverse().find((message) => message.role === "user");
       record.userMessage = messageText(lastUser?.content);
+      record.userImage = await messageImage(lastUser?.content);
       const fixture = llmFixtureFor(str(body.system), record.userMessage);
       return send(res, 200, {
         id: `msg_${randomUUID()}`,

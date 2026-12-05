@@ -8,6 +8,7 @@ import {
   Brush,
   Camera,
   CheckCircle2,
+  GitBranch,
   GripVertical,
   History,
   Layers,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { useGridHistoryStore } from "@/stores/grid-history-store";
 import MaskBrushPanel, { InpaintRequest } from "@/components/inpaint/MaskBrushPanel";
+import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 
 export interface GridSlotState {
@@ -102,6 +104,12 @@ export interface GridCanvasProps {
   /** Called with the server's new layout after a reorder, undo, redo or restore. */
   onLayoutChange: (layout: { slots: GridSlotState[]; compositeGridUrl: string; anchorSlot: number }) => void;
   onError: (message: string | null) => void;
+  /**
+   * Starts a new grid from one tile ("Expand from This Frame"). Resolves once the new grid is on the
+   * canvas; rejects with the API's error text, which the branch panel shows. Without it tiles have
+   * no branch button.
+   */
+  onBranch?: (slot: GridSlotState, request: BranchRequest & { expectedFrameId: string }) => Promise<void>;
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -142,8 +150,8 @@ function isTypingTarget(target: EventTarget | null): boolean {
  * The live 3×3 tile grid. While a grid generates it shows per-slot progress; once the grid is
  * completed its tiles can be swapped by drag-and-drop, by Shift+Arrow on a focused tile or with the
  * "move to slot" control, a single tile can be re-rendered through the camera rig panel or edited
- * in one region through the inpaint brush panel, and every change can be undone, redone or restored
- * from the history list.
+ * in one region through the inpaint brush panel, a tile can be expanded into a new grid through the
+ * branch panel, and every change can be undone, redone or restored from the history list.
  */
 export default function GridCanvas({
   gridId,
@@ -152,6 +160,7 @@ export default function GridCanvas({
   editable,
   onLayoutChange,
   onError,
+  onBranch,
 }: GridCanvasProps) {
   const undoCount = useGridHistoryStore((state) => state.undoStack.length);
   const redoCount = useGridHistoryStore((state) => state.redoStack.length);
@@ -169,6 +178,10 @@ export default function GridCanvas({
   const [inpaintFrameId, setInpaintFrameId] = useState<string | null>(null);
   const [inpaintBusy, setInpaintBusy] = useState(false);
   const [inpaintError, setInpaintError] = useState<string | null>(null);
+  /** Frame id of the tile whose branch panel is open. */
+  const [branchFrameId, setBranchFrameId] = useState<string | null>(null);
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
   /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
   const [showingBefore, setShowingBefore] = useState<string[]>([]);
   const busyRef = useRef(false);
@@ -204,6 +217,8 @@ export default function GridCanvas({
     setRigError(null);
     setInpaintFrameId(null);
     setInpaintError(null);
+    setBranchFrameId(null);
+    setBranchError(null);
     setShowingBefore([]);
   }, [gridId]);
 
@@ -328,6 +343,36 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
+  /** Opens one of the three tile panels (or closes it when it is open); the other two close. */
+  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch", frameId: string | null) => {
+    setRigError(null);
+    setInpaintError(null);
+    setBranchError(null);
+    setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
+    setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
+    setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
+  }, []);
+
+  /** Starts a new grid from one tile; an API error is shown in the panel and this grid stays. */
+  const applyBranch = useCallback(
+    (slot: GridSlotState, request: BranchRequest) => {
+      if (!canEdit || !gridId || !slot.id || !onBranch) return;
+      const frameId = slot.id;
+      setBranchError(null);
+      setBranchBusy(true);
+      void runLocked(async () => {
+        try {
+          await onBranch(slot, { ...request, expectedFrameId: frameId });
+        } catch (err: unknown) {
+          setBranchError(describeError(err));
+        } finally {
+          setBranchBusy(false);
+        }
+      });
+    },
+    [canEdit, gridId, onBranch, runLocked]
+  );
+
   const restoreViaServer = useCallback(
     (actionId: string) =>
       requestLayout(
@@ -381,7 +426,17 @@ export default function GridCanvas({
   }, [undo, redo]);
 
   const onTileKeyDown = (event: React.KeyboardEvent<HTMLDivElement>, slotIndex: number) => {
-    if (!event.shiftKey || event.target !== event.currentTarget) return;
+    if (event.target !== event.currentTarget) return;
+    // B on a focused tile opens "Expand from This Frame"
+    if (event.key.toLowerCase() === "b" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (onBranch && editable && slot?.id && slot.imageUrl && !branchBusy) {
+        event.preventDefault();
+        togglePanel("branch", slot.id);
+      }
+      return;
+    }
+    if (!event.shiftKey) return;
     const column = (slotIndex - 1) % 3;
     let target: number | null = null;
     if (event.key === "ArrowLeft" && column > 0) target = slotIndex - 1;
@@ -396,6 +451,7 @@ export default function GridCanvas({
 
   const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
+  const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
 
   return (
     <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
@@ -408,7 +464,13 @@ export default function GridCanvas({
           {locked && (
             <span className="text-xs text-slate-400 flex items-center gap-1.5" role="status">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-              {rigBusy ? "Rendering tile..." : inpaintBusy ? "Inpainting tile..." : "Re-stitching..."}
+              {rigBusy
+                ? "Rendering tile..."
+                : inpaintBusy
+                  ? "Inpainting tile..."
+                  : branchBusy
+                    ? "Planning branched grid..."
+                    : "Re-stitching..."}
             </span>
           )}
           <button
@@ -442,7 +504,8 @@ export default function GridCanvas({
       {editable && (
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
-          on a tile re-renders that tile alone; the brush button repaints a region you mask.
+          on a tile re-renders that tile alone; the brush button repaints a region you mask; the branch
+          button (or B on a focused tile) expands that frame into a new grid.
         </p>
       )}
 
@@ -457,6 +520,7 @@ export default function GridCanvas({
           const shownImageUrl = beforeShown ? slot.previousImageUrl : slot.imageUrl;
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
+          const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -509,7 +573,9 @@ export default function GridCanvas({
                       ? "border-indigo-400 ring-1 ring-indigo-400/60"
                       : inpaintOpen
                         ? "border-rose-400 ring-1 ring-rose-400/60"
-                      : "border-slate-800 hover:border-indigo-500/50"
+                        : branchOpen
+                          ? "border-emerald-400 ring-1 ring-emerald-400/60"
+                          : "border-slate-800 hover:border-indigo-500/50"
               } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
               }`}
@@ -580,12 +646,7 @@ export default function GridCanvas({
                       aria-expanded={rigOpen}
                       title="Camera rig: re-render this tile"
                       data-testid={`grid-rig-${slot.frameIndex}`}
-                      onClick={() => {
-                        setRigError(null);
-                        setRigFrameId(rigOpen ? null : slot.id ?? null);
-                        setInpaintFrameId(null);
-                        setInpaintError(null);
-                      }}
+                      onClick={() => togglePanel("rig", slot.id ?? null)}
                       className={`rounded border p-0.5 cursor-pointer ${
                         rigOpen
                           ? "bg-indigo-600 border-indigo-300 text-white"
@@ -602,12 +663,7 @@ export default function GridCanvas({
                       aria-expanded={inpaintOpen}
                       title="Inpaint brush: repaint a masked region of this tile"
                       data-testid={`grid-inpaint-${slot.frameIndex}`}
-                      onClick={() => {
-                        setInpaintError(null);
-                        setInpaintFrameId(inpaintOpen ? null : slot.id ?? null);
-                        setRigFrameId(null);
-                        setRigError(null);
-                      }}
+                      onClick={() => togglePanel("inpaint", slot.id ?? null)}
                       className={`rounded border p-0.5 cursor-pointer ${
                         inpaintOpen
                           ? "bg-rose-600 border-rose-300 text-white"
@@ -615,6 +671,23 @@ export default function GridCanvas({
                       }`}
                     >
                       <Brush className="w-3 h-3" />
+                    </button>
+                  )}
+                  {editable && onBranch && slot.id && slot.imageUrl && (
+                    <button
+                      type="button"
+                      aria-label={`Expand from This Frame: slot ${slot.frameIndex}`}
+                      aria-expanded={branchOpen}
+                      title="Expand from This Frame (B)"
+                      data-testid={`grid-branch-${slot.frameIndex}`}
+                      onClick={() => togglePanel("branch", slot.id ?? null)}
+                      className={`rounded border p-0.5 cursor-pointer ${
+                        branchOpen
+                          ? "bg-emerald-600 border-emerald-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
+                      }`}
+                    >
+                      <GitBranch className="w-3 h-3" />
                     </button>
                   )}
                   {editable && (
@@ -686,6 +759,21 @@ export default function GridCanvas({
           onClose={() => {
             setInpaintFrameId(null);
             setInpaintError(null);
+          }}
+        />
+      )}
+
+      {editable && branchSlot && (
+        <BranchPanel
+          key={`${branchSlot.id}:${branchSlot.imageUrl}`}
+          tile={branchSlot}
+          busy={branchBusy}
+          enabled={canEdit || branchBusy}
+          error={branchError}
+          onApply={(request) => applyBranch(branchSlot, request)}
+          onClose={() => {
+            setBranchFrameId(null);
+            setBranchError(null);
           }}
         />
       )}

@@ -233,6 +233,34 @@ export const LockedStyleAnchorSchema = z.object({
 });
 export type LockedStyleAnchor = z.infer<typeof LockedStyleAnchorSchema>;
 
+/** Branched ideation: the frame of the parent grid that the new grid expands from. */
+export const BranchSourceSchema = z.object({
+  parent_frame_index: z.number().int().min(1).max(9),
+  parent_user_prompt: z.string(),
+  shot_type: z.string(),
+  lens_and_camera: z.string(),
+  generation_prompt: z.string(),
+  parent_style_anchor: LockedStyleAnchorSchema.optional(),
+});
+export type BranchSource = z.infer<typeof BranchSourceSchema>;
+
+/** One frame that is already rendered and fixed in a pinboard grid. */
+export const PinnedFrameSchema = z.object({
+  frame_index: z.number().int().min(1).max(9),
+  shot_type: z.string(),
+  lens_and_camera: z.string(),
+  generation_prompt: z.string(),
+});
+export type PinnedFrame = z.infer<typeof PinnedFrameSchema>;
+
+/** Pinboard "Best-Of" grid: frames picked from other grids, and where they came from. */
+export const PinboardContextSchema = z.object({
+  pinned_frames: z.array(PinnedFrameSchema).min(1).max(8),
+  source_style_anchors: z.array(LockedStyleAnchorSchema),
+  source_prompts: z.array(z.string()),
+});
+export type PinboardContext = z.infer<typeof PinboardContextSchema>;
+
 export const GridDirectorInputSchema = z.object({
   user_prompt: z.string().optional(),
   reference_image: z.string().optional(),
@@ -249,6 +277,10 @@ export const GridDirectorInputSchema = z.object({
   current_frame: RegenerationCurrentFrameSchema.optional(),
   /** Single-tile regeneration: the user's own instruction for the target frame. */
   custom_prompt_override: z.string().optional(),
+  /** Branched ideation ("Expand from This Frame"): the source frame shown in the anchor slot. */
+  branch_source: BranchSourceSchema.optional(),
+  /** Pinboard grid with fewer than 9 picked frames: the fixed frames the director plans around. */
+  pinboard_context: PinboardContextSchema.optional(),
 });
 export type GridDirectorInput = z.infer<typeof GridDirectorInputSchema>;
 export type GridDirectorRawInput = z.input<typeof GridDirectorInputSchema>;
@@ -273,6 +305,15 @@ export function getGridCoordinate(frameIndex: number): GridCoordinate {
     throw new Error(`Invalid frame index ${frameIndex}. Must be 1 to 9.`);
   }
   return coord;
+}
+
+function styleAnchorLines(anchor: LockedStyleAnchor, indent: string): string[] {
+  const lines: string[] = [];
+  if (anchor.subject_dna) lines.push(`${indent}subject_dna: ${anchor.subject_dna}`);
+  if (anchor.environment_dna) lines.push(`${indent}environment_dna: ${anchor.environment_dna}`);
+  if (anchor.lighting_and_lut) lines.push(`${indent}lighting_and_lut: ${anchor.lighting_and_lut}`);
+  if (anchor.aspect_ratio) lines.push(`${indent}aspect_ratio: ${anchor.aspect_ratio}`);
+  return lines;
 }
 
 /**
@@ -380,6 +421,58 @@ export function buildGridDirectorPrompt(rawInput: z.input<typeof GridDirectorInp
     }
     lines.push(
       `INSTRUCTION: Maintain the exact global_style_anchor from prior frames. Regenerate ONLY Frame ${target.frame_index} and output its updated frame definition in the 'frames' array.`
+    );
+  } else if (input.branch_source) {
+    const source = input.branch_source;
+    lines.push("\n*** SPECIAL MODE: BRANCHED IDEATION ***");
+    lines.push(
+      `This grid expands Frame ${source.parent_frame_index} of an earlier grid. That picture is the supplied reference image and is shown unchanged in Anchor Slot: Frame ${input.anchor_slot}.`
+    );
+    if (source.parent_user_prompt.trim().length > 0) {
+      lines.push(`Concept of the earlier grid: "${source.parent_user_prompt.trim()}"`);
+    }
+    lines.push("Source Frame Definition:");
+    lines.push(`  shot_type: ${source.shot_type}`);
+    lines.push(`  lens_and_camera: ${source.lens_and_camera}`);
+    lines.push(`  generation_prompt: ${source.generation_prompt}`);
+    const parentAnchor = source.parent_style_anchor ? styleAnchorLines(source.parent_style_anchor, "  ") : [];
+    if (parentAnchor.length > 0) {
+      lines.push(
+        "Style anchor of the earlier grid (keep subject, environment and lighting consistent with it):"
+      );
+      lines.push(...parentAnchor);
+    }
+    lines.push(
+      `INSTRUCTION: Return all 9 frames. Frame ${input.anchor_slot} describes the source picture as it is. The other 8 frames are new, deeper angles of this same moment (closer details, reverse and side angles, wider context, the beat just before or after); none of them repeats the source shot or another frame.`
+    );
+  } else if (input.pinboard_context) {
+    const context = input.pinboard_context;
+    const pinned = [...context.pinned_frames].sort((a, b) => a.frame_index - b.frame_index);
+    const pinnedSlots = pinned.map((frame) => frame.frame_index);
+    const openSlots = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((slot) => !pinnedSlots.includes(slot));
+    lines.push("\n*** SPECIAL MODE: PINBOARD BEST-OF GRID ***");
+    lines.push(
+      `Pinned frames: ${pinned.length}. They were picked from earlier grids, are already rendered and must not change (Frames ${pinnedSlots.join(", ")}).`
+    );
+    for (const frame of pinned) {
+      lines.push(
+        `- Frame ${frame.frame_index} (fixed): ${frame.shot_type} (${frame.lens_and_camera}) — ${frame.generation_prompt}`
+      );
+    }
+    const sourcePrompts = context.source_prompts.map((prompt) => prompt.trim()).filter((prompt) => prompt.length > 0);
+    if (sourcePrompts.length > 0) {
+      lines.push("Concepts of the source grids:");
+      for (const prompt of sourcePrompts) lines.push(`- "${prompt}"`);
+    }
+    context.source_style_anchors.forEach((anchor, idx) => {
+      const anchorLines = styleAnchorLines(anchor, "  ");
+      if (anchorLines.length > 0) {
+        lines.push(`Style anchor of source grid ${idx + 1}:`);
+        lines.push(...anchorLines);
+      }
+    });
+    lines.push(
+      `INSTRUCTION: Return all 9 frames and one global_style_anchor that unifies the source grids. Repeat the pinned frames as given. Frames ${openSlots.join(", ")} are new shots that complement the pinned ones and repeat none of them.`
     );
   } else {
     lines.push(
