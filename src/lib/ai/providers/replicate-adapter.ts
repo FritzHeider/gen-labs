@@ -302,6 +302,8 @@ export class ReplicateProviderAdapter implements AIProviderAdapter {
       image: options.imageUrl,
       mask: options.maskUrl,
       prompt: options.prompt,
+      // The model's default output is JPEG
+      output_format: "png",
     };
 
     if (options.seed !== undefined) {

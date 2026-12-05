@@ -33,6 +33,7 @@ declare module "lucide-react" {
   export const Share2: LucideIcon;
   export const Settings: LucideIcon;
   export const Eraser: LucideIcon;
+  export const Brush: LucideIcon;
   export const Lock: LucideIcon;
   export const Plus: LucideIcon;
   export const Wand2: LucideIcon;

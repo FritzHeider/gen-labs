@@ -168,21 +168,22 @@ export class FalProviderAdapter implements AIProviderAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Masked Inpainting (tile_inpaint) — default: fal-ai/flux-fill
+  // 3. Masked Inpainting (tile_inpaint) — default: fal-ai/flux-pro/v1/fill (FLUX.1 Fill [pro])
   // ---------------------------------------------------------------------------
   public async inpaintTile(options: InpaintTileOptions): Promise<InpaintTileResult> {
     const startTime = performance.now();
     const fetchFn = this.getFetch(options.fetchFn);
     const apiKey = this.getApiKey();
-    const model = options.model ?? "fal-ai/flux-fill";
+    const model = options.model ?? "fal-ai/flux-pro/v1/fill";
 
+    // The fill endpoint takes no mask blur and no negative prompt; image and mask must have the
+    // same size. PNG output, because the default is JPEG.
     const payload = {
       image_url: options.imageUrl,
       mask_url: options.maskUrl,
       prompt: options.prompt,
-      negative_prompt: options.negativePrompt,
-      mask_blur: options.maskBlurPx ?? 4,
       seed: options.seed,
+      output_format: "png",
     };
 
     const data = await this.callModel<{

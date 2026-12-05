@@ -211,7 +211,7 @@ export async function loadEditableGrid(gridId: string): Promise<GridRecord> {
 }
 
 export interface LayoutPlan {
-  actionType: "reorder_tiles" | "restore_history" | "regenerate_tile";
+  actionType: "reorder_tiles" | "restore_history" | "regenerate_tile" | "inpaint_tile";
   /** Target state of every frame, in slot order. */
   targetFrames: GridFrameSnapshot[];
   anchorSlot: number;

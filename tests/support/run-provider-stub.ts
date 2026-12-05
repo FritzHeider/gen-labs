@@ -9,6 +9,7 @@ import { startProviderStub } from "./provider-stub-server";
  *   GET  /__stub/requests   requests received so far
  *   POST /__stub/fail       { provider, bodyIncludes?, status?, times? | "all" }
  *   POST /__stub/delay      { provider, ms, times? }   hold upcoming requests before answering
+ *   POST /__stub/set        { inpaintIgnoresMask }      the fill model repaints the whole picture
  *   POST /__stub/reset      forget requests, failure and delay rules
  */
 async function main(): Promise<void> {

@@ -63,6 +63,23 @@ export interface StubDelayRule {
   times?: number;
 }
 
+/** What a fill / inpaint model was sent, in full (`requests[].body` is shortened). */
+export interface StubInpaintCall {
+  provider: StubProvider;
+  model: string;
+  prompt: string;
+  seed: unknown;
+  outputFormat: unknown;
+  /** The picture and the mask as sent, when they came as data URLs. */
+  image: Buffer | null;
+  mask: Buffer | null;
+}
+
+export interface StubSettings {
+  /** The fill model repaints the whole picture, as a provider that ignores the mask would. */
+  inpaintIgnoresMask?: boolean;
+}
+
 export interface ProviderStubOptions {
   port?: number;
   /** Key the stub accepts. Default `stub-key`. */
@@ -74,6 +91,10 @@ export interface ProviderStub {
   url: string;
   port: number;
   requests: StubRequestRecord[];
+  /** Every fill / inpaint model call so far, with the full picture and mask. */
+  inpaintCalls: StubInpaintCall[];
+  /** Changes how the stub's models behave until the next reset. */
+  set(settings: StubSettings): void;
   /** Makes upcoming matching provider requests fail. */
   fail(rule: StubFailureRule): void;
   /** Holds upcoming requests to a provider for a while before answering them. */
@@ -272,7 +293,11 @@ function num(value: unknown, fallback: number): number {
 }
 
 /** Runs one media model. `input` uses Fal field names; Replicate inputs are mapped by the caller. */
-async function runMediaModel(model: string, input: Record<string, unknown>): Promise<{ kind: ModelKind; url: string; width?: number; height?: number }> {
+async function runMediaModel(
+  model: string,
+  input: Record<string, unknown>,
+  settings: StubSettings = {}
+): Promise<{ kind: ModelKind; url: string; width?: number; height?: number }> {
   const kind = kindOfModel(model);
   const prompt = str(input.prompt, model);
   switch (kind) {
@@ -287,7 +312,11 @@ async function runMediaModel(model: string, input: Record<string, unknown>): Pro
       return { kind, url: pngDataUrl(up.bytes), width: up.width, height: up.height };
     }
     case "inpaint": {
-      const bytes = await renderInpaint(await sourceImage(input.image_url, prompt), decodeDataUrl(input.mask_url), prompt);
+      const bytes = await renderInpaint(
+        await sourceImage(input.image_url, prompt),
+        settings.inpaintIgnoresMask ? null : decodeDataUrl(input.mask_url),
+        prompt
+      );
       return { kind, url: pngDataUrl(bytes) };
     }
     case "depth":
@@ -333,6 +362,7 @@ function replicateInput(input: Record<string, unknown>): Record<string, unknown>
     mask_url: input.mask,
     scale: input.scale,
     duration: input.duration,
+    output_format: input.output_format,
   };
 }
 
@@ -390,6 +420,21 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
   let failures: PendingFailure[] = [];
   let delays: Array<StubDelayRule & { remaining: number }> = [];
   const predictions = new Map<string, Record<string, unknown>>();
+  const inpaintCalls: StubInpaintCall[] = [];
+  let settings: StubSettings = {};
+
+  function noteInpaint(provider: StubProvider, model: string, input: Record<string, unknown>): void {
+    if (kindOfModel(model) !== "inpaint") return;
+    inpaintCalls.push({
+      provider,
+      model,
+      prompt: str(input.prompt),
+      seed: input.seed,
+      outputFormat: input.output_format,
+      image: decodeDataUrl(input.image_url),
+      mask: decodeDataUrl(input.mask_url),
+    });
+  }
 
   function takeFailure(provider: StubProvider, rawBody: string): PendingFailure | null {
     const hit = failures.find(
@@ -443,9 +488,15 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       }
       if (method === "POST" && pathname === "/__stub/reset") {
         requests.length = 0;
+        inpaintCalls.length = 0;
         failures = [];
         delays = [];
+        settings = {};
         return send(res, 200, { ok: true });
+      }
+      if (method === "POST" && pathname === "/__stub/set") {
+        settings = { ...settings, inpaintIgnoresMask: body.inpaintIgnoresMask === true };
+        return send(res, 200, { ok: true, settings });
       }
       if (method === "POST" && pathname === "/__stub/delay") {
         const provider = str(body.provider);
@@ -539,7 +590,8 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     if (provider === "fal" && method === "POST" && rest.length > 1) {
       const model = rest.slice(1);
       record.model = model;
-      return send(res, 200, falResponse(await runMediaModel(model, body), body.seed));
+      noteInpaint(provider, model, body);
+      return send(res, 200, falResponse(await runMediaModel(model, body, settings), body.seed));
     }
 
     if (provider === "replicate") {
@@ -548,7 +600,8 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
         const model = create[1];
         record.model = model;
         const input = (body.input ?? {}) as Record<string, unknown>;
-        const result = await runMediaModel(model, replicateInput(input));
+        noteInpaint(provider, model, replicateInput(input));
+        const result = await runMediaModel(model, replicateInput(input), settings);
         const id = randomUUID().replace(/-/g, "");
         const done = {
           id,
@@ -629,12 +682,18 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
     url: origin,
     port,
     requests,
+    inpaintCalls,
+    set(next) {
+      settings = { ...settings, ...next };
+    },
     fail: addFailure,
     delay: addDelay,
     reset() {
       requests.length = 0;
+      inpaintCalls.length = 0;
       failures = [];
       delays = [];
+      settings = {};
     },
     env() {
       return {

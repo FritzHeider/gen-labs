@@ -183,7 +183,7 @@ export function isRigChange(body: RegenerateFrameRequest): boolean {
   );
 }
 
-function parseLockedStyleAnchor(globalStyleJson: string): LockedStyleAnchor | undefined {
+export function parseLockedStyleAnchor(globalStyleJson: string): LockedStyleAnchor | undefined {
   try {
     const parsed = LockedStyleAnchorSchema.safeParse(JSON.parse(globalStyleJson));
     return parsed.success ? parsed.data : undefined;
@@ -216,7 +216,7 @@ async function resolveExistingAssetTokens(
 }
 
 /** Maps a failure of the AI layer onto a request error: 503 not configured, 502 providers failed. */
-function aiRequestError(error: unknown, what: string): unknown {
+export function aiRequestError(error: unknown, what: string): unknown {
   if (error instanceof GridRequestError) return error;
   if (error instanceof AIProviderNotConfiguredError) return new GridRequestError(503, error.message);
   if (error instanceof LlmProvidersFailedError || error instanceof AIProviderFailoverError) {

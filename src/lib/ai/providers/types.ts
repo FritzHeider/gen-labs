@@ -87,11 +87,11 @@ export interface UpscaleTileResult {
 // 3. Masked Inpainting (tile_inpaint)
 // ---------------------------------------------------------------------------
 export interface InpaintTileOptions {
+  /** The picture to edit. */
   imageUrl: string;
+  /** Same size as the picture; white is repainted, black is kept. Soften its edge before the call if wanted. */
   maskUrl: string;
   prompt: string;
-  negativePrompt?: string;
-  maskBlurPx?: number;
   seed?: number;
   model?: string;
   projectId?: string | null;

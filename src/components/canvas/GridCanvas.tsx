@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeftRight,
+  Brush,
   Camera,
   CheckCircle2,
   GripVertical,
@@ -16,6 +17,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { useGridHistoryStore } from "@/stores/grid-history-store";
+import MaskBrushPanel, { InpaintRequest } from "@/components/inpaint/MaskBrushPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 
 export interface GridSlotState {
@@ -33,7 +35,7 @@ export interface GridSlotState {
   seed?: number | null;
   directorNote?: string;
   imageUrl?: string;
-  /** The picture this tile showed before its last regeneration. */
+  /** The picture this tile showed before its last regeneration or inpaint. */
   previousImageUrl?: string | null;
   status: "idle" | "generating" | "completed" | "failed";
   errorMessage?: string;
@@ -139,8 +141,9 @@ function isTypingTarget(target: EventTarget | null): boolean {
 /**
  * The live 3×3 tile grid. While a grid generates it shows per-slot progress; once the grid is
  * completed its tiles can be swapped by drag-and-drop, by Shift+Arrow on a focused tile or with the
- * "move to slot" control, a single tile can be re-rendered through the camera rig panel, and every
- * change can be undone, redone or restored from the history list.
+ * "move to slot" control, a single tile can be re-rendered through the camera rig panel or edited
+ * in one region through the inpaint brush panel, and every change can be undone, redone or restored
+ * from the history list.
  */
 export default function GridCanvas({
   gridId,
@@ -162,7 +165,11 @@ export default function GridCanvas({
   const [rigFrameId, setRigFrameId] = useState<string | null>(null);
   const [rigBusy, setRigBusy] = useState(false);
   const [rigError, setRigError] = useState<string | null>(null);
-  /** Frame ids of tiles currently showing the picture from before their last regeneration. */
+  /** Frame id of the tile whose inpaint brush panel is open. Only one of the two panels is open at a time. */
+  const [inpaintFrameId, setInpaintFrameId] = useState<string | null>(null);
+  const [inpaintBusy, setInpaintBusy] = useState(false);
+  const [inpaintError, setInpaintError] = useState<string | null>(null);
+  /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
   const [showingBefore, setShowingBefore] = useState<string[]>([]);
   const busyRef = useRef(false);
 
@@ -195,6 +202,8 @@ export default function GridCanvas({
     setDragOver(null);
     setRigFrameId(null);
     setRigError(null);
+    setInpaintFrameId(null);
+    setInpaintError(null);
     setShowingBefore([]);
   }, [gridId]);
 
@@ -293,6 +302,32 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
+  /** Repaints the brushed region of one tile; an API error is shown in the panel and the strokes stay. */
+  const applyInpaint = useCallback(
+    (slot: GridSlotState, request: InpaintRequest) => {
+      if (!canEdit || !gridId || !slot.id) return;
+      const frameId = slot.id;
+      setInpaintError(null);
+      setInpaintBusy(true);
+      void runLocked(async () => {
+        try {
+          const actionId = await requestLayout(
+            `/api/grids/${gridId}/frames/${slot.frameIndex}/inpaint`,
+            { ...request, expectedFrameId: frameId },
+            "Could not inpaint the tile"
+          );
+          useGridHistoryStore.getState().recordAction(actionId);
+          setShowingBefore((ids) => ids.filter((id) => id !== frameId));
+        } catch (err: unknown) {
+          setInpaintError(describeError(err));
+        } finally {
+          setInpaintBusy(false);
+        }
+      });
+    },
+    [canEdit, gridId, requestLayout, runLocked]
+  );
+
   const restoreViaServer = useCallback(
     (actionId: string) =>
       requestLayout(
@@ -360,6 +395,7 @@ export default function GridCanvas({
   };
 
   const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
+  const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
 
   return (
     <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
@@ -372,7 +408,7 @@ export default function GridCanvas({
           {locked && (
             <span className="text-xs text-slate-400 flex items-center gap-1.5" role="status">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-              {rigBusy ? "Rendering tile..." : "Re-stitching..."}
+              {rigBusy ? "Rendering tile..." : inpaintBusy ? "Inpainting tile..." : "Re-stitching..."}
             </span>
           )}
           <button
@@ -406,7 +442,7 @@ export default function GridCanvas({
       {editable && (
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
-          on a tile re-renders that tile alone.
+          on a tile re-renders that tile alone; the brush button repaints a region you mask.
         </p>
       )}
 
@@ -420,6 +456,7 @@ export default function GridCanvas({
           const beforeShown = Boolean(slot.id && slot.previousImageUrl && showingBefore.includes(slot.id));
           const shownImageUrl = beforeShown ? slot.previousImageUrl : slot.imageUrl;
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
+          const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -470,6 +507,8 @@ export default function GridCanvas({
                     ? "border-emerald-400 ring-2 ring-emerald-400/50"
                     : rigOpen
                       ? "border-indigo-400 ring-1 ring-indigo-400/60"
+                      : inpaintOpen
+                        ? "border-rose-400 ring-1 ring-rose-400/60"
                       : "border-slate-800 hover:border-indigo-500/50"
               } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
@@ -478,7 +517,7 @@ export default function GridCanvas({
               {shownImageUrl ? (
                 <img
                   src={shownImageUrl}
-                  alt={beforeShown ? `Tile ${slot.frameIndex} before regeneration` : `Tile ${slot.frameIndex}`}
+                  alt={beforeShown ? `Tile ${slot.frameIndex} before its last change` : `Tile ${slot.frameIndex}`}
                   data-testid={`grid-tile-image-${slot.frameIndex}`}
                   draggable={false}
                   className="absolute inset-0 w-full h-full object-cover"
@@ -515,7 +554,7 @@ export default function GridCanvas({
                     <button
                       type="button"
                       aria-pressed={beforeShown}
-                      title={beforeShown ? "Showing the picture before regeneration" : "Show the picture before regeneration"}
+                      title={beforeShown ? "Showing the picture before the last change" : "Show the picture before the last change"}
                       data-testid={`grid-before-after-${slot.frameIndex}`}
                       onClick={() => {
                         const frameId = slot.id;
@@ -544,6 +583,8 @@ export default function GridCanvas({
                       onClick={() => {
                         setRigError(null);
                         setRigFrameId(rigOpen ? null : slot.id ?? null);
+                        setInpaintFrameId(null);
+                        setInpaintError(null);
                       }}
                       className={`rounded border p-0.5 cursor-pointer ${
                         rigOpen
@@ -552,6 +593,28 @@ export default function GridCanvas({
                       }`}
                     >
                       <Camera className="w-3 h-3" />
+                    </button>
+                  )}
+                  {editable && slot.id && slot.imageUrl && (
+                    <button
+                      type="button"
+                      aria-label={`Inpaint brush for slot ${slot.frameIndex}`}
+                      aria-expanded={inpaintOpen}
+                      title="Inpaint brush: repaint a masked region of this tile"
+                      data-testid={`grid-inpaint-${slot.frameIndex}`}
+                      onClick={() => {
+                        setInpaintError(null);
+                        setInpaintFrameId(inpaintOpen ? null : slot.id ?? null);
+                        setRigFrameId(null);
+                        setRigError(null);
+                      }}
+                      className={`rounded border p-0.5 cursor-pointer ${
+                        inpaintOpen
+                          ? "bg-rose-600 border-rose-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-rose-400"
+                      }`}
+                    >
+                      <Brush className="w-3 h-3" />
                     </button>
                   )}
                   {editable && (
@@ -608,6 +671,21 @@ export default function GridCanvas({
           onClose={() => {
             setRigFrameId(null);
             setRigError(null);
+          }}
+        />
+      )}
+
+      {editable && inpaintSlot && (
+        <MaskBrushPanel
+          key={`${inpaintSlot.id}:${inpaintSlot.imageUrl}`}
+          tile={inpaintSlot}
+          busy={inpaintBusy}
+          enabled={canEdit || inpaintBusy}
+          error={inpaintError}
+          onApply={(request) => applyInpaint(inpaintSlot, request)}
+          onClose={() => {
+            setInpaintFrameId(null);
+            setInpaintError(null);
           }}
         />
       )}
