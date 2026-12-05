@@ -6,7 +6,12 @@ import { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { GRID_DIRECTOR_FIXTURE, STYLE_DNA_FIXTURE } from "./llm-fixtures";
+import {
+  GRID_DIRECTOR_FIXTURE,
+  REGENERATION_REQUEST_MARKER,
+  STYLE_DNA_FIXTURE,
+  buildRegenerationFixture,
+} from "./llm-fixtures";
 
 /**
  * Test-only HTTP server that speaks the wire formats of the four AI providers the app calls
@@ -31,6 +36,8 @@ export interface StubRequestRecord {
   authorized: boolean;
   status: number;
   body: unknown;
+  /** OpenAI and Anthropic requests: the full text of the user message (`body` is shortened). */
+  userMessage?: string;
   /** When the request arrived and when its response was complete, in ms on the stub's own monotonic clock. */
   receivedAtMs: number;
   finishedAtMs: number | null;
@@ -100,8 +107,9 @@ function colourFor(text: string): { r: number; g: number; b: number } {
 }
 
 /** A solid tile with a darker inner block, so it is a real picture with more than one colour. */
-async function renderTile(prompt: string, width: number, height: number): Promise<Buffer> {
-  const colour = colourFor(prompt);
+async function renderTile(prompt: string, width: number, height: number, seed?: unknown): Promise<Buffer> {
+  // A seed, when the caller sends one, changes the picture; the same prompt and seed repeat it
+  const colour = colourFor(typeof seed === "number" ? `${prompt}#seed=${seed}` : prompt);
   const inner = await sharp({
     create: {
       width: Math.max(1, Math.round(width / 4)),
@@ -272,7 +280,7 @@ async function runMediaModel(model: string, input: Record<string, unknown>): Pro
       const size = (input.image_size ?? {}) as { width?: unknown; height?: unknown };
       const width = clampSize(size.width, 1280);
       const height = clampSize(size.height, 720);
-      return { kind, url: pngDataUrl(await renderTile(prompt, width, height)), width, height };
+      return { kind, url: pngDataUrl(await renderTile(prompt, width, height, input.seed)), width, height };
     }
     case "upscale": {
       const up = await renderUpscale(await sourceImage(input.image_url, prompt), Math.min(4, Math.max(1, num(input.scale, 2))));
@@ -320,6 +328,7 @@ function replicateInput(input: Record<string, unknown>): Record<string, unknown>
   return {
     prompt: input.prompt,
     image_size: { width, height },
+    seed: input.seed,
     image_url: input.image ?? input.start_image ?? input.image_url,
     mask_url: input.mask,
     scale: input.scale,
@@ -327,8 +336,23 @@ function replicateInput(input: Record<string, unknown>): Record<string, unknown>
   };
 }
 
-function llmFixtureFor(systemPrompt: string): unknown {
-  if (/Core Visual Director/.test(systemPrompt)) return GRID_DIRECTOR_FIXTURE;
+/** The text of a chat message whose content is a string or a list of parts (text and images). */
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part: unknown) =>
+      part && typeof part === "object" && "text" in part && typeof part.text === "string" ? part.text : ""
+    )
+    .join("\n");
+}
+
+function llmFixtureFor(systemPrompt: string, userMessage: string): unknown {
+  if (/Core Visual Director/.test(systemPrompt)) {
+    return userMessage.includes(REGENERATION_REQUEST_MARKER)
+      ? buildRegenerationFixture(userMessage)
+      : GRID_DIRECTOR_FIXTURE;
+  }
   if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
   throw new StubHttpError(400, "provider stub: no fixture for this system prompt (add one in tests/support/llm-fixtures.ts)");
 }
@@ -483,7 +507,9 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
       record.model = str(body.model) || null;
       const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : [];
       const system = messages.find((message) => message.role === "system");
-      const fixture = llmFixtureFor(str(system?.content));
+      const user = [...messages].reverse().find((message) => message.role === "user");
+      record.userMessage = messageText(user?.content);
+      const fixture = llmFixtureFor(str(system?.content), record.userMessage);
       return send(res, 200, {
         id: `chatcmpl-${randomUUID()}`,
         object: "chat.completion",
@@ -495,7 +521,10 @@ export async function startProviderStub(options?: ProviderStubOptions): Promise<
 
     if (provider === "anthropic" && method === "POST" && rest === "/v1/messages") {
       record.model = str(body.model) || null;
-      const fixture = llmFixtureFor(str(body.system));
+      const anthropicMessages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : [];
+      const lastUser = [...anthropicMessages].reverse().find((message) => message.role === "user");
+      record.userMessage = messageText(lastUser?.content);
+      const fixture = llmFixtureFor(str(body.system), record.userMessage);
       return send(res, 200, {
         id: `msg_${randomUUID()}`,
         type: "message",

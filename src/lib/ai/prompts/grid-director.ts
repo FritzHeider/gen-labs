@@ -204,13 +204,34 @@ export type CustomPresetSlot = z.infer<typeof CustomPresetSlotSchema>;
 
 export const RegenerationTargetSchema = z.object({
   frame_index: z.number().int().min(1).max(9),
-  camera_adjustment: z.string().optional(),
+  camera_adjustment: CameraAdjustmentEnum.optional(),
   camera_azimuth_deg: z.number().min(-180).max(180).optional(),
   camera_elevation_deg: z.number().min(-90).max(90).optional(),
   focal_length_mm: z.number().positive().optional(),
   aperture: z.string().optional(),
 });
 export type RegenerationTarget = z.infer<typeof RegenerationTargetSchema>;
+
+/** The frame being regenerated, as it is stored now (single-tile regeneration only). */
+export const RegenerationCurrentFrameSchema = z.object({
+  shot_type: z.string(),
+  lens_and_camera: z.string(),
+  focal_length_mm: z.number(),
+  aperture: z.string(),
+  camera_azimuth_deg: z.number(),
+  camera_elevation_deg: z.number(),
+  generation_prompt: z.string(),
+});
+export type RegenerationCurrentFrame = z.infer<typeof RegenerationCurrentFrameSchema>;
+
+/** The style anchor of an existing grid; fields the grid does not have are left out. */
+export const LockedStyleAnchorSchema = z.object({
+  subject_dna: z.string().optional(),
+  environment_dna: z.string().optional(),
+  lighting_and_lut: z.string().optional(),
+  aspect_ratio: z.string().optional(),
+});
+export type LockedStyleAnchor = z.infer<typeof LockedStyleAnchorSchema>;
 
 export const GridDirectorInputSchema = z.object({
   user_prompt: z.string().optional(),
@@ -222,6 +243,12 @@ export const GridDirectorInputSchema = z.object({
   color_lut: z.string().optional(),
   aspect_ratio: AspectRatioEnum.default("16:9"),
   regeneration_target: RegenerationTargetSchema.nullable().optional(),
+  /** Single-tile regeneration: the grid's stored global_style_anchor, which must not change. */
+  locked_global_style_anchor: LockedStyleAnchorSchema.optional(),
+  /** Single-tile regeneration: the target frame's current definition. */
+  current_frame: RegenerationCurrentFrameSchema.optional(),
+  /** Single-tile regeneration: the user's own instruction for the target frame. */
+  custom_prompt_override: z.string().optional(),
 });
 export type GridDirectorInput = z.infer<typeof GridDirectorInputSchema>;
 export type GridDirectorRawInput = z.input<typeof GridDirectorInputSchema>;
@@ -329,6 +356,27 @@ export function buildGridDirectorPrompt(rawInput: z.input<typeof GridDirectorInp
     }
     if (target.aperture) {
       lines.push(`Specific Aperture: ${target.aperture}`);
+    }
+    const anchor = input.locked_global_style_anchor;
+    if (anchor && Object.values(anchor).some((value) => value && value.trim().length > 0)) {
+      lines.push("\nLocked global_style_anchor (return it unchanged):");
+      if (anchor.subject_dna) lines.push(`  subject_dna: ${anchor.subject_dna}`);
+      if (anchor.environment_dna) lines.push(`  environment_dna: ${anchor.environment_dna}`);
+      if (anchor.lighting_and_lut) lines.push(`  lighting_and_lut: ${anchor.lighting_and_lut}`);
+      if (anchor.aspect_ratio) lines.push(`  aspect_ratio: ${anchor.aspect_ratio}`);
+    }
+    if (input.current_frame) {
+      const current = input.current_frame;
+      lines.push(`\nCurrent Definition of Frame ${target.frame_index}:`);
+      lines.push(`  shot_type: ${current.shot_type}`);
+      lines.push(`  lens_and_camera: ${current.lens_and_camera}`);
+      lines.push(
+        `  focal_length_mm: ${current.focal_length_mm}, aperture: ${current.aperture}, camera_azimuth_deg: ${current.camera_azimuth_deg}, camera_elevation_deg: ${current.camera_elevation_deg}`
+      );
+      lines.push(`  generation_prompt: ${current.generation_prompt}`);
+    }
+    if (input.custom_prompt_override && input.custom_prompt_override.trim().length > 0) {
+      lines.push(`\nUser Instruction for Frame ${target.frame_index}: "${input.custom_prompt_override.trim()}"`);
     }
     lines.push(
       `INSTRUCTION: Maintain the exact global_style_anchor from prior frames. Regenerate ONLY Frame ${target.frame_index} and output its updated frame definition in the 'frames' array.`

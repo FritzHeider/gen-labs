@@ -209,7 +209,7 @@ function errorMessage(error: unknown): string {
  * Loads an image (data URL, /media path or public https URL), verifies it decodes, and returns it
  * cover-fitted to the exact tile dimensions as PNG (lossless working format for LUT grading).
  */
-async function loadTileSource(
+export async function loadTileSource(
   imageUrl: string,
   dimensions: { width: number; height: number },
   loadOptions: AssetLoadOptions,
@@ -232,7 +232,7 @@ async function loadTileSource(
  * built-in preset matching colorLut. Other colorLut values (free-form film stocks such as
  * "Kodak Portra 400") are handled by the director prompt only and return null here.
  */
-async function resolveGridLut(
+export async function resolveGridLut(
   grid: { colorLut: string | null; customLutUrl: string | null },
   loadOptions: AssetLoadOptions
 ): Promise<CubeLut | null> {

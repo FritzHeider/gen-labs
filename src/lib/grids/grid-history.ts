@@ -71,7 +71,7 @@ const PresenceRulesSchema = z.array(
   z.object({ assetId: z.string(), frames: z.array(z.number().int()) })
 );
 
-type GridRecord = NonNullable<Awaited<ReturnType<typeof getGridById>>>;
+export type GridRecord = NonNullable<Awaited<ReturnType<typeof getGridById>>>;
 type FrameRecord = Omit<GridRecord["frames"][number], "upscales" | "comments">;
 
 export interface GridHistoryOptions {
@@ -101,7 +101,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function toFrameSnapshot(frame: FrameRecord): GridFrameSnapshot {
+export function toFrameSnapshot(frame: FrameRecord): GridFrameSnapshot {
   return {
     id: frame.id,
     frameIndex: frame.frameIndex,
@@ -160,7 +160,7 @@ export function parseGridSnapshot(
   return snapshot.success ? { frames: snapshot.data.frames, grid: snapshot.data.grid } : null;
 }
 
-function parsePresenceRules(assetPresenceJson: string): AssetPresenceRule[] {
+export function parsePresenceRules(assetPresenceJson: string): AssetPresenceRule[] {
   try {
     const parsed = PresenceRulesSchema.safeParse(JSON.parse(assetPresenceJson));
     return parsed.success ? parsed.data : [];
@@ -188,7 +188,7 @@ function compositeKeyFromUrl(gridId: string, compositeGridUrl: string | null): s
 }
 
 /** Loads a grid and checks it is in a state where its layout may change. */
-async function loadEditableGrid(gridId: string): Promise<GridRecord> {
+export async function loadEditableGrid(gridId: string): Promise<GridRecord> {
   const grid = await getGridById(gridId);
   if (!grid) {
     throw new GridRequestError(404, `Grid with ID "${gridId}" not found`);
@@ -210,8 +210,8 @@ async function loadEditableGrid(gridId: string): Promise<GridRecord> {
   return grid;
 }
 
-interface LayoutPlan {
-  actionType: "reorder_tiles" | "restore_history";
+export interface LayoutPlan {
+  actionType: "reorder_tiles" | "restore_history" | "regenerate_tile";
   /** Target state of every frame, in slot order. */
   targetFrames: GridFrameSnapshot[];
   anchorSlot: number;
@@ -222,8 +222,9 @@ interface LayoutPlan {
  * Stitches the contact sheet for the target layout, stores it under a new key and commits the
  * layout with its history entry in one transaction. The previous sheet is removed only after the
  * commit, and the new one is removed if the commit fails, so the stored URL always has a file.
+ * The caller must hold the grid's lock and pass the grid as `loadEditableGrid` returned it.
  */
-async function applyLayout(
+export async function applyLayout(
   grid: GridRecord,
   plan: LayoutPlan,
   options: GridHistoryOptions | undefined

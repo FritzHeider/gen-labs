@@ -4,6 +4,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowLeftRight,
+  Camera,
   CheckCircle2,
   GripVertical,
   History,
@@ -14,6 +16,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { useGridHistoryStore } from "@/stores/grid-history-store";
+import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
@@ -24,8 +27,14 @@ export interface GridSlotState {
   lensAndCamera?: string;
   focalLengthMm?: number;
   aperture?: string;
+  cameraAzimuthDeg?: number;
+  cameraElevationDeg?: number;
+  /** Seed of the stored picture, when one is known. */
+  seed?: number | null;
   directorNote?: string;
   imageUrl?: string;
+  /** The picture this tile showed before its last regeneration. */
+  previousImageUrl?: string | null;
   status: "idle" | "generating" | "completed" | "failed";
   errorMessage?: string;
   latencyMs?: number;
@@ -40,8 +49,12 @@ export interface GridFrameDto {
   lensAndCamera: string;
   focalLengthMm: number;
   aperture: string;
+  cameraAzimuthDeg?: number;
+  cameraElevationDeg?: number;
+  seed?: number | null;
   directorNote: string;
   imageUrl: string;
+  previousImageUrl?: string | null;
 }
 
 export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
@@ -55,8 +68,12 @@ export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
       lensAndCamera: frame.lensAndCamera,
       focalLengthMm: frame.focalLengthMm,
       aperture: frame.aperture,
+      cameraAzimuthDeg: frame.cameraAzimuthDeg,
+      cameraElevationDeg: frame.cameraElevationDeg,
+      seed: frame.seed,
       directorNote: frame.directorNote,
       imageUrl: frame.imageUrl,
+      previousImageUrl: frame.previousImageUrl,
       status: "completed" as const,
     }));
 }
@@ -122,7 +139,8 @@ function isTypingTarget(target: EventTarget | null): boolean {
 /**
  * The live 3×3 tile grid. While a grid generates it shows per-slot progress; once the grid is
  * completed its tiles can be swapped by drag-and-drop, by Shift+Arrow on a focused tile or with the
- * "move to slot" control, and every change can be undone, redone or restored from the history list.
+ * "move to slot" control, a single tile can be re-rendered through the camera rig panel, and every
+ * change can be undone, redone or restored from the history list.
  */
 export default function GridCanvas({
   gridId,
@@ -140,6 +158,12 @@ export default function GridCanvas({
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  /** Frame id of the tile whose camera rig panel is open (the id follows the picture when tiles move). */
+  const [rigFrameId, setRigFrameId] = useState<string | null>(null);
+  const [rigBusy, setRigBusy] = useState(false);
+  const [rigError, setRigError] = useState<string | null>(null);
+  /** Frame ids of tiles currently showing the picture from before their last regeneration. */
+  const [showingBefore, setShowingBefore] = useState<string[]>([]);
   const busyRef = useRef(false);
 
   const locked = busy || historyPending;
@@ -169,6 +193,9 @@ export default function GridCanvas({
     setHistory([]);
     setDragFrom(null);
     setDragOver(null);
+    setRigFrameId(null);
+    setRigError(null);
+    setShowingBefore([]);
   }, [gridId]);
 
   // The history list is only meaningful for a completed grid
@@ -240,6 +267,32 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
+  /** Re-renders one tile through the camera rig; an API error is shown in the panel and the tile stays. */
+  const renderRig = useCallback(
+    (slot: GridSlotState, request: CameraRigRequest) => {
+      if (!canEdit || !gridId || !slot.id) return;
+      const frameId = slot.id;
+      setRigError(null);
+      setRigBusy(true);
+      void runLocked(async () => {
+        try {
+          const actionId = await requestLayout(
+            `/api/grids/${gridId}/frames/${slot.frameIndex}/regenerate`,
+            { ...request, expectedFrameId: frameId },
+            "Could not regenerate the tile"
+          );
+          useGridHistoryStore.getState().recordAction(actionId);
+          setShowingBefore((ids) => ids.filter((id) => id !== frameId));
+        } catch (err: unknown) {
+          setRigError(describeError(err));
+        } finally {
+          setRigBusy(false);
+        }
+      });
+    },
+    [canEdit, gridId, requestLayout, runLocked]
+  );
+
   const restoreViaServer = useCallback(
     (actionId: string) =>
       requestLayout(
@@ -306,6 +359,8 @@ export default function GridCanvas({
     }
   };
 
+  const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
+
   return (
     <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
       <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -317,7 +372,7 @@ export default function GridCanvas({
           {locked && (
             <span className="text-xs text-slate-400 flex items-center gap-1.5" role="status">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-              Re-stitching...
+              {rigBusy ? "Rendering tile..." : "Re-stitching..."}
             </span>
           )}
           <button
@@ -350,7 +405,8 @@ export default function GridCanvas({
 
       {editable && (
         <p className="text-[11px] text-slate-500">
-          Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow.
+          Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
+          on a tile re-renders that tile alone.
         </p>
       )}
 
@@ -361,6 +417,9 @@ export default function GridCanvas({
       >
         {slots.map((slot) => {
           const isDropTarget = dragFrom !== null && dragOver === slot.frameIndex && dragFrom !== slot.frameIndex;
+          const beforeShown = Boolean(slot.id && slot.previousImageUrl && showingBefore.includes(slot.id));
+          const shownImageUrl = beforeShown ? slot.previousImageUrl : slot.imageUrl;
+          const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -409,15 +468,18 @@ export default function GridCanvas({
                   ? "border-rose-500/60"
                   : isDropTarget
                     ? "border-emerald-400 ring-2 ring-emerald-400/50"
-                    : "border-slate-800 hover:border-indigo-500/50"
+                    : rigOpen
+                      ? "border-indigo-400 ring-1 ring-indigo-400/60"
+                      : "border-slate-800 hover:border-indigo-500/50"
               } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
               }`}
             >
-              {slot.imageUrl ? (
+              {shownImageUrl ? (
                 <img
-                  src={slot.imageUrl}
-                  alt={`Tile ${slot.frameIndex}`}
+                  src={shownImageUrl}
+                  alt={beforeShown ? `Tile ${slot.frameIndex} before regeneration` : `Tile ${slot.frameIndex}`}
+                  data-testid={`grid-tile-image-${slot.frameIndex}`}
                   draggable={false}
                   className="absolute inset-0 w-full h-full object-cover"
                 />
@@ -449,6 +511,49 @@ export default function GridCanvas({
                   #{slot.frameIndex} {slot.gridCoordinate}
                 </span>
                 <span className="flex items-center gap-1">
+                  {editable && slot.id && slot.previousImageUrl && (
+                    <button
+                      type="button"
+                      aria-pressed={beforeShown}
+                      title={beforeShown ? "Showing the picture before regeneration" : "Show the picture before regeneration"}
+                      data-testid={`grid-before-after-${slot.frameIndex}`}
+                      onClick={() => {
+                        const frameId = slot.id;
+                        if (!frameId) return;
+                        setShowingBefore((ids) =>
+                          ids.includes(frameId) ? ids.filter((id) => id !== frameId) : [...ids, frameId]
+                        );
+                      }}
+                      className={`rounded border px-1 py-0.5 flex items-center gap-1 cursor-pointer ${
+                        beforeShown
+                          ? "bg-amber-500/90 border-amber-300 text-black"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-indigo-400"
+                      }`}
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      {beforeShown ? "Before" : "After"}
+                    </button>
+                  )}
+                  {editable && slot.id && (
+                    <button
+                      type="button"
+                      aria-label={`Camera rig for slot ${slot.frameIndex}`}
+                      aria-expanded={rigOpen}
+                      title="Camera rig: re-render this tile"
+                      data-testid={`grid-rig-${slot.frameIndex}`}
+                      onClick={() => {
+                        setRigError(null);
+                        setRigFrameId(rigOpen ? null : slot.id ?? null);
+                      }}
+                      className={`rounded border p-0.5 cursor-pointer ${
+                        rigOpen
+                          ? "bg-indigo-600 border-indigo-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-indigo-400"
+                      }`}
+                    >
+                      <Camera className="w-3 h-3" />
+                    </button>
+                  )}
                   {editable && (
                     <select
                       aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
@@ -491,6 +596,21 @@ export default function GridCanvas({
           );
         })}
       </div>
+
+      {editable && rigSlot && (
+        <CameraRigPanel
+          key={`${rigSlot.id}:${rigSlot.imageUrl}`}
+          tile={rigSlot}
+          busy={rigBusy}
+          enabled={canEdit || rigBusy}
+          error={rigError}
+          onRender={(request) => renderRig(rigSlot, request)}
+          onClose={() => {
+            setRigFrameId(null);
+            setRigError(null);
+          }}
+        />
+      )}
 
       {editable && history.length > 0 && (
         <div className="space-y-2" data-testid="grid-history">

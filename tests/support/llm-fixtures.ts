@@ -193,3 +193,47 @@ export const GRID_DIRECTOR_FIXTURE: GridDirectorOutput = {
     },
   ],
 };
+
+/** Marks a Grid Director user message that asks for one frame only (written by `buildGridDirectorPrompt`). */
+export const REGENERATION_REQUEST_MARKER = "SINGLE-TILE REGENERATION REQUEST";
+
+/**
+ * The director's answer to a single-tile regeneration request: one frame, built from the request
+ * itself (target frame, camera cue and the exact numbers it names), so different requests give
+ * different prompts and therefore different stub pictures.
+ */
+export function buildRegenerationFixture(userMessage: string): GridDirectorOutput {
+  const frameIndex = Number(userMessage.match(/Target Frame to Regenerate: Frame (\d)/)?.[1] ?? 1);
+  const base = GRID_DIRECTOR_FIXTURE.frames[frameIndex - 1] ?? GRID_DIRECTOR_FIXTURE.frames[0];
+  const numberAfter = (label: string): number | undefined => {
+    const found = userMessage.match(new RegExp(`${label}: (-?\\d+(?:\\.\\d+)?)`))?.[1];
+    return found === undefined ? undefined : Number(found);
+  };
+  const adjustment = userMessage.match(/Camera Adjustment Cue: (\w+)/)?.[1];
+  const instruction = userMessage.match(/User Instruction for Frame \d: "([^"]*)"/)?.[1];
+  const focal = numberAfter("Specific Focal Length") ?? base.focal_length_mm;
+  const aperture = userMessage.match(/Specific Aperture: (\S+)/)?.[1] ?? base.aperture;
+  const azimuth = numberAfter("Specific Camera Azimuth") ?? base.camera_azimuth_deg;
+  const elevation = numberAfter("Specific Camera Elevation") ?? base.camera_elevation_deg;
+  const cue = adjustment ? adjustment.replace(/_/g, " ") : "re-framed";
+
+  return {
+    global_style_anchor: GRID_DIRECTOR_FIXTURE.global_style_anchor,
+    frames: [
+      {
+        ...base,
+        frame_index: frameIndex,
+        shot_type: `${base.shot_type} (${cue})`,
+        lens_and_camera: `${focal}mm, ${aperture}, azimuth ${azimuth}°, elevation ${elevation}°`,
+        focal_length_mm: focal,
+        aperture,
+        camera_azimuth_deg: azimuth,
+        camera_elevation_deg: elevation,
+        director_note: `Regenerated with ${cue}.`,
+        generation_prompt: `Regenerated frame ${frameIndex}, ${cue}: ${focal}mm at ${aperture}, camera azimuth ${azimuth}°, elevation ${elevation}°.${
+          instruction ? ` ${instruction}.` : ""
+        } ${base.generation_prompt}`,
+      },
+    ],
+  };
+}

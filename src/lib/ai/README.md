@@ -37,3 +37,15 @@ or to the moment the attempt failed (HTTP error, network error, rejected content
 the content was then rejected (empty, not JSON, schema mismatch): that call was billed, so its cost
 is recorded. Prices are the gpt-4o / claude-3-5-sonnet list prices whatever model is configured,
 and a success row without a usage block assumes 1000 / 400 tokens (`fix:llm-openai-reasoning-params`).
+
+## Seeds and repeatable tiles
+
+Single-tile regeneration (`src/lib/grids/frame-regenerate.ts`) always chooses the seed on the server,
+sends it to the image provider and stores it on the frame: the seed in the request, else the frame's
+stored seed when `lockSeed` is set, else a random integer in 0..2147483647.
+
+"Deterministic" here means only that the same prompt, size, model and seed are sent again. Whether
+the picture repeats is up to the provider, and it does not repeat across a failover: Fal and
+Replicate run different models. Fal reports the seed it used; the Replicate adapter returns the seed
+it was given, so a tile first rendered through Replicate without a seed has none stored.
+
