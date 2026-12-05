@@ -1,8 +1,12 @@
 import { prisma } from "../prisma";
 
+export type AssetLockerCategory = "character" | "mascot" | "product" | "environment" | "style_dna";
+
 export interface CreateAssetLockerItemInput {
+  /** Optional caller-chosen ID, used when media must be stored under the ID before the row exists. */
+  id?: string;
   name: string;
-  category: "character" | "mascot" | "product" | "environment" | "style_dna" | string;
+  category: AssetLockerCategory;
   referenceImageUrl: string;
   cutoutImageUrl?: string | null;
   lockedVisualDna: string | Record<string, unknown>;
@@ -10,7 +14,7 @@ export interface CreateAssetLockerItemInput {
 
 export interface UpdateAssetLockerItemInput {
   name?: string;
-  category?: string;
+  category?: AssetLockerCategory;
   referenceImageUrl?: string;
   cutoutImageUrl?: string | null;
   lockedVisualDna?: string | Record<string, unknown>;
@@ -24,6 +28,7 @@ export async function createAssetLockerItem(data: CreateAssetLockerItemInput) {
 
   return prisma.assetLockerItem.create({
     data: {
+      ...(data.id ? { id: data.id } : {}),
       name: data.name,
       category: data.category,
       referenceImageUrl: data.referenceImageUrl,

@@ -7,11 +7,17 @@ import {
   StyleDnaInputSchema,
   STYLE_DNA_SYSTEM_PROMPT,
   buildStyleDnaPrompt,
-  GridDirectorOutput,
-  GridDirectorOutputSchema,
 } from "./prompts";
+import { getProviderBaseUrl } from "./endpoints";
+import { getLlmTimeoutMs, withDeadline } from "./deadline";
+import {
+  AIProviderEndpointError,
+  AIProviderNotConfiguredError,
+  LlmProvidersFailedError,
+  LlmRequestTimeoutError,
+} from "./errors";
 
-export type LlmProvider = "openai" | "anthropic" | "mock";
+export type LlmProvider = "openai" | "anthropic";
 
 export interface StructuredCompletionOptions<T> {
   systemPrompt: string;
@@ -35,6 +41,44 @@ export interface StructuredCompletionResult<T> {
   model: string;
   latencyMs: number;
   estimatedUsd: number;
+}
+
+/** What one provider attempt yields; the caller adds the measured latency. */
+type ProviderAttemptResult<T> = Omit<StructuredCompletionResult<T>, "latencyMs">;
+
+/**
+ * A provider answered 2xx but its content was unusable (empty, not JSON, or not matching the
+ * schema). The call was billed, so the error carries the cost for the failed usage row.
+ */
+class LlmResponseRejectedError extends Error {
+  public readonly estimatedUsd: number;
+
+  constructor(message: string, estimatedUsd: number) {
+    super(message);
+    this.name = "LlmResponseRejectedError";
+    this.estimatedUsd = estimatedUsd;
+  }
+}
+
+/**
+ * Turns the text of a 2xx answer into validated data. `billedUsd` is the cost of the answer
+ * according to its usage block (0 when it has none) and is attached to a rejection.
+ */
+function parseStructuredContent<T>(
+  providerLabel: string,
+  rawText: unknown,
+  schema: StructuredCompletionOptions<T>["schema"],
+  billedUsd: number
+): { data: T; rawJson: string } {
+  try {
+    if (!rawText || typeof rawText !== "string") {
+      throw new Error(`${providerLabel} returned empty message content`);
+    }
+    const rawJson = cleanJsonString(rawText);
+    return { data: schema.parse(JSON.parse(rawJson)), rawJson };
+  } catch (err: unknown) {
+    throw new LlmResponseRejectedError(err instanceof Error ? err.message : String(err), billedUsd);
+  }
 }
 
 /**
@@ -96,225 +140,15 @@ function estimateAnthropicCost(usage?: { input_tokens?: number; output_tokens?: 
 }
 
 /**
- * Deterministic mock data generator when no live API keys are provided or MOCK_LLM=true.
- */
-export function getDeterministicMockResponse<T>(
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
-  schemaName?: string
-): T {
-  if (schemaName === "StyleDna" || schema === (StyleDnaSchema as unknown as z.ZodType<T>)) {
-    const mockStyleDna: StyleDna = {
-      subject_dna:
-        "Cinematic human subject with tailored neutral wool coat, natural skin texture, and sharp eye catchlights.",
-      environment_dna:
-        "Minimalist brutalist architectural interior with textured raw concrete and high-contrast ambient shadows.",
-      lighting_and_lut:
-        "Low-key 3:1 contrast ratio, soft 5600K daylight key light from 45-degree angle, gentle warm fill.",
-      color_palette: [
-        { name: "Obsidian Slate", hex: "#1e293b", role: "dominant" },
-        { name: "Concrete Grey", hex: "#64748b", role: "secondary" },
-        { name: "Amber Ochre", hex: "#f59e0b", role: "accent" },
-        { name: "Abyssal Shadow", hex: "#0f172a", role: "shadow" },
-        { name: "Soft Alabaster", hex: "#f8fafc", role: "highlight" },
-      ],
-      lens_and_composition:
-        "50mm prime lens, f/2.0 aperture, medium close-up shot at eye level with shallow depth of field.",
-      artistic_medium: "35mm anamorphic film photography with subtle organic grain.",
-      suggested_cube_lut: "Kodak Portra 400",
-      negative_cues:
-        "harsh digital clipping, neon oversaturation, plastic skin smoothing, cartoon outlines",
-      confidence_score: 0.95,
-    };
-    return schema.parse(mockStyleDna);
-  }
-
-  if (
-    schemaName === "GridDirectorOutput" ||
-    schema === (GridDirectorOutputSchema as unknown as z.ZodType<T>)
-  ) {
-    const mockGridDirector: GridDirectorOutput = {
-      global_style_anchor: {
-        subject_dna:
-          "Cinematic hero subject with tailored neutral wool coat, natural skin texture, and sharp eye catchlights.",
-        environment_dna:
-          "Moody architectural interior with textured raw concrete and high-contrast ambient shadows.",
-        lighting_and_lut:
-          "Low-key 3:1 contrast ratio, soft 5600K daylight key light with Kodak Portra 400 filmic grade.",
-        aspect_ratio: "16:9",
-      },
-      frames: [
-        {
-          frame_index: 1,
-          grid_coordinate: "row_1_col_1",
-          is_anchor_reference: false,
-          shot_type: "Establishing Wide Shot",
-          lens_and_camera: "24mm anamorphic, f/5.6, eye-level, slight dolly-in",
-          focal_length_mm: 24,
-          aperture: "f/5.6",
-          camera_azimuth_deg: 0,
-          camera_elevation_deg: 0,
-          safe_zone_notes: "Clean upper-left negative space for title text; bottom-right clear of key details",
-          animatic_motion_cue: "Slow forward push-in (1.0x to 1.08x over 2.5s)",
-          video_handoff_tags: ["establishing", "start_frame_candidate"],
-          director_note: "Introduces the environment and establishes scale before cutting closer.",
-          generation_prompt: "Cinematic establishing wide shot of architectural interior, 24mm anamorphic lens, f/5.6, dramatic lighting.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 2,
-          grid_coordinate: "row_1_col_2",
-          is_anchor_reference: false,
-          shot_type: "Medium Hero Shot",
-          lens_and_camera: "50mm prime, f/2.8, eye-level",
-          focal_length_mm: 50,
-          aperture: "f/2.8",
-          camera_azimuth_deg: -15,
-          camera_elevation_deg: 0,
-          safe_zone_notes: "Centered subject safe zone",
-          animatic_motion_cue: "Gentle lateral track right",
-          video_handoff_tags: ["hero", "transition_candidate"],
-          director_note: "Classic rule-of-thirds subject presentation.",
-          generation_prompt: "Cinematic medium hero shot of subject, 50mm prime, f/2.8 aperture, balanced composition, soft bokeh.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 3,
-          grid_coordinate: "row_1_col_3",
-          is_anchor_reference: false,
-          shot_type: "Dynamic Low-Angle Shot",
-          lens_and_camera: "35mm prime, f/2.8, looking upward +25°",
-          focal_length_mm: 35,
-          aperture: "f/2.8",
-          camera_azimuth_deg: 20,
-          camera_elevation_deg: -25,
-          safe_zone_notes: "Heroic scale with negative space in upper third",
-          animatic_motion_cue: "Upward pedestal boom",
-          video_handoff_tags: ["dynamic", "scale_contrast"],
-          director_note: "Heroic scale and tension looking upward.",
-          generation_prompt: "Dramatic low-angle cinematic shot looking upward +25°, 35mm prime, heroic scale, atmospheric rim light.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 4,
-          grid_coordinate: "row_2_col_1",
-          is_anchor_reference: false,
-          shot_type: "Over-the-Shoulder / POV Perspective",
-          lens_and_camera: "35mm prime, f/2.0, foreground shoulder depth",
-          focal_length_mm: 35,
-          aperture: "f/2.0",
-          camera_azimuth_deg: -45,
-          camera_elevation_deg: 5,
-          safe_zone_notes: "Left third occupied by foreground silhouette",
-          animatic_motion_cue: "Slow rack focus from foreground to midground",
-          video_handoff_tags: ["pov", "narrative_arc"],
-          director_note: "Immersive foreground depth and spatial blocking.",
-          generation_prompt: "Cinematic over-the-shoulder POV perspective, 35mm prime, f/2.0, deep foreground silhouette leading to focal subject.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 5,
-          grid_coordinate: "row_2_col_2",
-          is_anchor_reference: false,
-          shot_type: "Signature Hero Close-Up",
-          lens_and_camera: "85mm portrait prime, f/1.4, shallow DOF",
-          focal_length_mm: 85,
-          aperture: "f/1.4",
-          camera_azimuth_deg: 0,
-          camera_elevation_deg: 0,
-          safe_zone_notes: "Tight crop centered within safe zone",
-          animatic_motion_cue: "Micro slow-motion push-in",
-          video_handoff_tags: ["hero_anchor", "emotion_peak"],
-          director_note: "Signature emotional peak and micro-texture detail.",
-          generation_prompt: "Signature hero close-up portrait, 85mm f/1.4 lens, shallow depth-of-field, exquisite skin texture and eye catchlights.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 6,
-          grid_coordinate: "row_2_col_3",
-          is_anchor_reference: false,
-          shot_type: "High-Angle / 45° Elevated View",
-          lens_and_camera: "28mm wide, f/4.0, elevated looking down",
-          focal_length_mm: 28,
-          aperture: "f/4.0",
-          camera_azimuth_deg: 30,
-          camera_elevation_deg: 45,
-          safe_zone_notes: "Downward perspective with clean margins",
-          animatic_motion_cue: "Crane descent along 45-degree axis",
-          video_handoff_tags: ["spatial_blocking", "overview"],
-          director_note: "Spatial layout and blocking from an elevated vantage.",
-          generation_prompt: "High-angle 45-degree elevated cinematic view, 28mm wide lens, architectural perspective looking down on scene.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 7,
-          grid_coordinate: "row_3_col_1",
-          is_anchor_reference: false,
-          shot_type: "Extreme Macro / Texture Detail",
-          lens_and_camera: "100mm macro, f/2.8, 1:1 reproduction",
-          focal_length_mm: 100,
-          aperture: "f/2.8",
-          camera_azimuth_deg: 0,
-          camera_elevation_deg: -10,
-          safe_zone_notes: "High-detail macro texture filling frame",
-          animatic_motion_cue: "Slow linear horizontal macro crawl",
-          video_handoff_tags: ["macro", "texture_synthesis"],
-          director_note: "Extreme macro detail highlighting materiality and tactile texture.",
-          generation_prompt: "Extreme macro detail shot, 100mm macro lens, f/2.8, tactile fabric weave and material reflection, crisp sharpness.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 8,
-          grid_coordinate: "row_3_col_2",
-          is_anchor_reference: false,
-          shot_type: "Dynamic Motion / Dutch Angle",
-          lens_and_camera: "24mm wide, f/4.0, 15° roll angle",
-          focal_length_mm: 24,
-          aperture: "f/4.0",
-          camera_azimuth_deg: -20,
-          camera_elevation_deg: 10,
-          safe_zone_notes: "Angled horizon line; keep critical elements in diagonal bounds",
-          animatic_motion_cue: "Fast whip-pan transition cue",
-          video_handoff_tags: ["dynamic_motion", "dutch_angle"],
-          director_note: "Energetic Dutch tilt delivering urgency and dynamic kinetic rhythm.",
-          generation_prompt: "Dynamic Dutch tilt angle shot, 24mm wide lens with 15-degree roll, energetic motion lines and kinetic tension.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-        {
-          frame_index: 9,
-          grid_coordinate: "row_3_col_3",
-          is_anchor_reference: false,
-          shot_type: "Atmospheric Wide / Silhouette Outro",
-          lens_and_camera: "35mm prime, f/5.6, strong rim backlight",
-          focal_length_mm: 35,
-          aperture: "f/5.6",
-          camera_azimuth_deg: 0,
-          camera_elevation_deg: 0,
-          safe_zone_notes: "Dramatic negative space across upper half; bottom-right timestamp safe",
-          animatic_motion_cue: "Slow fade-out with gradual pull-back",
-          video_handoff_tags: ["outro", "end_frame_candidate"],
-          director_note: "Atmospheric rim-lit outro silhouette creating closure.",
-          generation_prompt: "Atmospheric wide cinematic outro shot, 35mm lens, golden rim backlighting with deep dramatic silhouette and atmospheric haze.",
-          negative_prompt: "blurry, low quality, artifacts, watermark",
-        },
-      ],
-    };
-    return schema.parse(mockGridDirector);
-  }
-
-  // Fallback generic parse attempt
-  return schema.parse({} as unknown as T);
-}
-
-/**
  * Executes an OpenAI multimodal structured chat completion.
  */
 async function callOpenAi<T>(
   options: StructuredCompletionOptions<T>,
   apiKey: string,
-  fetcher: typeof fetch
-): Promise<StructuredCompletionResult<T>> {
+  fetcher: typeof fetch,
+  signal: AbortSignal
+): Promise<ProviderAttemptResult<T>> {
   const model = options.model || process.env.OPENAI_MODEL || "gpt-4o";
-  const startTime = Date.now();
 
   const userContent: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
     { type: "text", text: options.userPrompt },
@@ -338,16 +172,15 @@ async function callOpenAi<T>(
     max_tokens: options.maxTokens ?? 4096,
   };
 
-  const response = await fetcher("https://api.openai.com/v1/chat/completions", {
+  const response = await fetcher(`${getProviderBaseUrl("openai")}/chat/completions`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
-
-  const latencyMs = Date.now() - startTime;
 
   if (!response.ok) {
     const errorBody = await response.text();
@@ -355,24 +188,19 @@ async function callOpenAi<T>(
   }
 
   const responseJson = await response.json();
-  const rawText = responseJson?.choices?.[0]?.message?.content;
-
-  if (!rawText) {
-    throw new Error("OpenAI returned empty message content");
-  }
-
-  const rawJson = cleanJsonString(rawText);
-  const parsedData = JSON.parse(rawJson);
-  const validated = options.schema.parse(parsedData);
-  const estimatedUsd = estimateOpenAiCost(responseJson?.usage);
+  const { data, rawJson } = parseStructuredContent(
+    "OpenAI",
+    responseJson?.choices?.[0]?.message?.content,
+    options.schema,
+    responseJson?.usage ? estimateOpenAiCost(responseJson.usage) : 0
+  );
 
   return {
-    data: validated,
+    data,
     rawJson,
     provider: "openai",
     model,
-    latencyMs,
-    estimatedUsd,
+    estimatedUsd: estimateOpenAiCost(responseJson?.usage),
   };
 }
 
@@ -382,10 +210,10 @@ async function callOpenAi<T>(
 async function callAnthropic<T>(
   options: StructuredCompletionOptions<T>,
   apiKey: string,
-  fetcher: typeof fetch
-): Promise<StructuredCompletionResult<T>> {
+  fetcher: typeof fetch,
+  signal: AbortSignal
+): Promise<ProviderAttemptResult<T>> {
   const model = options.model || process.env.ANTHROPIC_MODEL || "claude-3-5-sonnet-20241022";
-  const startTime = Date.now();
 
   const userContent: Array<
     | { type: "text"; text: string }
@@ -437,7 +265,7 @@ async function callAnthropic<T>(
     temperature: options.temperature ?? 0.2,
   };
 
-  const response = await fetcher("https://api.anthropic.com/v1/messages", {
+  const response = await fetcher(`${getProviderBaseUrl("anthropic")}/messages`, {
     method: "POST",
     headers: {
       "x-api-key": apiKey,
@@ -445,9 +273,8 @@ async function callAnthropic<T>(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
-
-  const latencyMs = Date.now() - startTime;
 
   if (!response.ok) {
     const errorBody = await response.text();
@@ -455,31 +282,55 @@ async function callAnthropic<T>(
   }
 
   const responseJson = await response.json();
-  const rawText = responseJson?.content?.[0]?.text;
-
-  if (!rawText) {
-    throw new Error("Anthropic returned empty message content");
-  }
-
-  const rawJson = cleanJsonString(rawText);
-  const parsedData = JSON.parse(rawJson);
-  const validated = options.schema.parse(parsedData);
-  const estimatedUsd = estimateAnthropicCost(responseJson?.usage);
+  const { data, rawJson } = parseStructuredContent(
+    "Anthropic",
+    responseJson?.content?.[0]?.text,
+    options.schema,
+    responseJson?.usage ? estimateAnthropicCost(responseJson.usage) : 0
+  );
 
   return {
-    data: validated,
+    data,
     rawJson,
     provider: "anthropic",
     model,
-    latencyMs,
-    estimatedUsd,
+    estimatedUsd: estimateAnthropicCost(responseJson?.usage),
   };
+}
+
+/**
+ * Runs one provider attempt under the LLM deadline (`LLM_TIMEOUT_MS`, default 90 s). The deadline
+ * covers the request, the body read, JSON parsing and the schema check; when it passes, the fetch
+ * is aborted and the attempt fails with `LlmRequestTimeoutError`.
+ */
+function callWithLlmDeadline<T>(
+  provider: LlmProvider,
+  operation: string,
+  run: (signal: AbortSignal) => Promise<ProviderAttemptResult<T>>
+): Promise<ProviderAttemptResult<T>> {
+  const timeoutMs = getLlmTimeoutMs();
+  return withDeadline(timeoutMs, () => new LlmRequestTimeoutError(provider, operation, timeoutMs), run);
+}
+
+const LLM_KEY_VARIABLES = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+
+/** True when at least one LLM provider has its API key set. */
+export function isLlmConfigured(): boolean {
+  return Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY);
+}
+
+/** Throws `AIProviderNotConfiguredError` when no LLM provider has its API key set. */
+export function assertLlmConfigured(): void {
+  if (!isLlmConfigured()) {
+    throw new AIProviderNotConfiguredError("LLM", LLM_KEY_VARIABLES);
+  }
 }
 
 /**
  * Universal Structured Completion with Automatic Failover:
  * Primary: OpenAI (`gpt-4o`) -> Fallback: Anthropic (`claude-3-5-sonnet-20241022`)
- * Fully logs telemetry and handles multimodal base64 / URL payloads.
+ * Each provider attempt runs under its own deadline (`LLM_TIMEOUT_MS`); a timeout fails over like
+ * any other provider error. Logs telemetry and handles multimodal base64 / URL payloads.
  */
 export async function generateStructuredCompletion<T>(
   options: StructuredCompletionOptions<T>
@@ -489,113 +340,51 @@ export async function generateStructuredCompletion<T>(
   const openAiKey = process.env.OPENAI_API_KEY;
   const anthropicKey = process.env.ANTHROPIC_API_KEY;
 
+  if (!openAiKey && !anthropicKey) {
+    throw new AIProviderNotConfiguredError("LLM", LLM_KEY_VARIABLES);
+  }
+
   const providerOrder: Array<"openai" | "anthropic"> =
     options.preferredProvider === "anthropic" ? ["anthropic", "openai"] : ["openai", "anthropic"];
 
   const errors: string[] = [];
 
   for (const provider of providerOrder) {
-    if (provider === "openai" && openAiKey) {
+    const apiKey = provider === "openai" ? openAiKey : anthropicKey;
+    if (!apiKey) continue;
+
+    // One clock per attempt: read when the attempt ends, whether it succeeded, failed or timed out.
+    const startedAt = performance.now();
+    const elapsedMs = () => Math.round(performance.now() - startedAt);
+    const logUsage = async (latencyMs: number, estimatedUsd: number, success: boolean) => {
       try {
-        const result = await callOpenAi(options, openAiKey, fetcher);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "openai",
-            latencyMs: result.latencyMs,
-            estimatedUsd: result.estimatedUsd,
-            success: true,
-          });
-        } catch {
-          // Non-fatal telemetry error
-        }
-        return result;
-      } catch (err: unknown) {
-        const errorMsg = err instanceof Error ? err.message : String(err);
-        errors.push(`OpenAI: ${errorMsg}`);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "openai",
-            latencyMs: 100,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Non-fatal
-        }
+        await logProviderUsage({ projectId: options.projectId, operation, provider, latencyMs, estimatedUsd, success });
+      } catch {
+        // Telemetry must not fail the completion
       }
-    } else if (provider === "anthropic" && anthropicKey) {
-      try {
-        const result = await callAnthropic(options, anthropicKey, fetcher);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "anthropic",
-            latencyMs: result.latencyMs,
-            estimatedUsd: result.estimatedUsd,
-            success: true,
-          });
-        } catch {
-          // Non-fatal telemetry error
-        }
-        return result;
-      } catch (err: unknown) {
-        const errorMsg = err instanceof Error ? err.message : String(err);
-        errors.push(`Anthropic: ${errorMsg}`);
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: "anthropic",
-            latencyMs: 100,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Non-fatal
-        }
-      }
-    }
-  }
-
-  // If live providers failed or were not configured:
-  const isMockAllowed =
-    process.env.MOCK_LLM === "true" ||
-    (process.env.NODE_ENV === "test" && !openAiKey && !anthropicKey);
-
-  if (isMockAllowed) {
-    const mockData = getDeterministicMockResponse(options.schema, options.schemaName);
-    const mockJson = JSON.stringify(mockData, null, 2);
-    try {
-      await logProviderUsage({
-        projectId: options.projectId,
-        operation,
-        provider: "mock",
-        latencyMs: 15,
-        estimatedUsd: 0.0001,
-        success: true,
-      });
-    } catch {
-      // Non-fatal
-    }
-
-    return {
-      data: mockData as T,
-      rawJson: mockJson,
-      provider: "mock",
-      model: "mock-director-v2",
-      latencyMs: 15,
-      estimatedUsd: 0.0001,
     };
+
+    try {
+      const attempt = await callWithLlmDeadline(provider, operation, (signal) =>
+        provider === "openai"
+          ? callOpenAi(options, apiKey, fetcher, signal)
+          : callAnthropic(options, apiKey, fetcher, signal)
+      );
+      const result: StructuredCompletionResult<T> = { ...attempt, latencyMs: elapsedMs() };
+      await logUsage(result.latencyMs, result.estimatedUsd, true);
+      return result;
+    } catch (err: unknown) {
+      const latencyMs = elapsedMs();
+      // A broken base URL setting is our own misconfiguration, not a provider failure
+      if (err instanceof AIProviderEndpointError) throw err;
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      errors.push(`${provider === "openai" ? "OpenAI" : "Anthropic"}: ${errorMsg}`);
+      // An answer we rejected was still billed; errors before any answer cost nothing
+      await logUsage(latencyMs, err instanceof LlmResponseRejectedError ? err.estimatedUsd : 0, false);
+    }
   }
 
-  throw new Error(
-    `All LLM providers failed or no API keys configured. Errors: [${errors.join("; ") || "Missing OPENAI_API_KEY or ANTHROPIC_API_KEY"}]`
-  );
+  throw new LlmProvidersFailedError(errors);
 }
 
 /**

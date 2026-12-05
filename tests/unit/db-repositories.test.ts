@@ -33,6 +33,8 @@ import {
   getVideoTransitionsByProject,
   getVideoTransitionById,
   updateVideoStatus,
+  updateVideoTransition,
+  findVideoTransitionsByStartFrame,
   createAssetLockerItem,
   listAssetLockerItems,
   getAssetLockerItemById,
@@ -423,6 +425,29 @@ describe("Database & Repository Layer (V2)", () => {
 
       const updated = await updateVideoStatus(video.id, "rendering", "https://storage.gridforge.ai/videos/trans_1_final.mp4");
       expect(updated.status).toBe("rendering");
+
+      // renderJson defaults to an empty object and is stored as given
+      expect(video.renderJson).toBe("{}");
+      const second = await createVideoTransition({
+        projectId: project.id,
+        startFrameId: startFrame.id,
+        endFrameId: endFrame.id,
+        renderJson: { requestKey: "abc", preset: "slow_burn" },
+        videoUrl: "",
+        status: "generating",
+      });
+      expect(JSON.parse(second.renderJson)).toEqual({ requestKey: "abc", preset: "slow_burn" });
+
+      // updateVideoTransition changes only what it is given, and can clear the URL
+      const kept = await updateVideoTransition(video.id, { status: "failed" });
+      expect(kept.videoUrl).toBe("https://storage.gridforge.ai/videos/trans_1_final.mp4");
+      const cleared = await updateVideoTransition(video.id, { videoUrl: "", renderJson: { error: "x" } });
+      expect([cleared.status, cleared.videoUrl, cleared.renderJson]).toEqual(["failed", "", '{"error":"x"}']);
+
+      const fromStart = await findVideoTransitionsByStartFrame(startFrame.id);
+      expect(fromStart.map((row) => row.id).sort()).toEqual([video.id, second.id].sort());
+      expect(fromStart[0].startFrame.frameIndex).toBe(startFrame.frameIndex);
+      expect(await findVideoTransitionsByStartFrame(endFrame.id)).toEqual([]);
     });
   });
 

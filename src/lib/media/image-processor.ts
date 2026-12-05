@@ -303,17 +303,7 @@ export interface ImageMetadataPayload {
   customTags?: Record<string, string>;
 }
 
-/**
- * Injects production EXIF metadata and tags into an image buffer.
- */
-export async function injectMetadata(
-  imageBuffer: Buffer | Uint8Array,
-  metadata: ImageMetadataPayload
-): Promise<Buffer> {
-  const buf = Buffer.isBuffer(imageBuffer) ? imageBuffer : Buffer.from(imageBuffer);
-  const inputImage = sharp(buf);
-  const inputMeta = await inputImage.metadata();
-
+function exifPayloadFor(metadata: ImageMetadataPayload): Record<string, Record<string, string>> {
   const userCommentJson = JSON.stringify({
     'gridforge:prompt': metadata.prompt,
     'gridforge:shotType': metadata.shotType,
@@ -331,7 +321,7 @@ export async function injectMetadata(
     ? metadata.prompt.slice(0, 1000)
     : 'GridForge Studio V2 Cinematic Shot';
 
-  const exifPayload = {
+  return {
     IFD0: {
       ImageDescription: promptDesc,
       Make: metadata.studioBrand || 'GridForge Studio V2',
@@ -342,8 +332,71 @@ export async function injectMetadata(
       UserComment: userCommentJson,
     },
   };
+}
 
-  let pipeline = inputImage.withExif(exifPayload);
+function xmlEscape(value: string): string {
+  return value
+    // Characters XML 1.0 does not allow at all
+    .replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * The XMP packet written into exported pictures: the prompt as `dc:description`, the tool name and
+ * the shot data as `gridforge:` properties (namespace `https://gridforge.studio/ns/1.0/`).
+ */
+export function buildXmpPacket(metadata: ImageMetadataPayload): string {
+  const properties: Array<[string, string | number | undefined]> = [
+    ['gridforge:ShotType', metadata.shotType],
+    ['gridforge:Lens', metadata.lens],
+    ['gridforge:FocalLength', metadata.focalLength],
+    ['gridforge:Aperture', metadata.aperture],
+    ['gridforge:CameraAzimuth', metadata.cameraAzimuth],
+    ['gridforge:CameraElevation', metadata.cameraElevation],
+    ['gridforge:Seed', metadata.seed],
+  ];
+  for (const [key, value] of Object.entries(metadata.customTags ?? {})) {
+    const name = key.replace(/[^A-Za-z0-9]/g, '');
+    if (/^[A-Za-z]/.test(name)) {
+      properties.push([`gridforge:${name[0].toUpperCase()}${name.slice(1)}`, value]);
+    }
+  }
+  const lines = properties
+    .filter((entry): entry is [string, string | number] => entry[1] !== undefined && entry[1] !== null && entry[1] !== '')
+    .map(([name, value]) => `   <${name}>${xmlEscape(String(value))}</${name}>`);
+  const description = xmlEscape(metadata.prompt || 'GridForge Studio V2 Cinematic Shot');
+  const rights = xmlEscape(metadata.copyright || 'GridForge Studio');
+  return [
+    '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+    ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+    '  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:gridforge="https://gridforge.studio/ns/1.0/">',
+    `   <dc:description><rdf:Alt><rdf:li xml:lang="x-default">${description}</rdf:li></rdf:Alt></dc:description>`,
+    `   <dc:rights><rdf:Alt><rdf:li xml:lang="x-default">${rights}</rdf:li></rdf:Alt></dc:rights>`,
+    `   <xmp:CreatorTool>${xmlEscape(metadata.studioBrand || 'GridForge Studio V2')}</xmp:CreatorTool>`,
+    ...lines,
+    '  </rdf:Description>',
+    ' </rdf:RDF>',
+    '</x:xmpmeta>',
+    '<?xpacket end="w"?>',
+  ].join('\n');
+}
+
+/**
+ * Injects production EXIF metadata and tags into an image buffer.
+ */
+export async function injectMetadata(
+  imageBuffer: Buffer | Uint8Array,
+  metadata: ImageMetadataPayload
+): Promise<Buffer> {
+  const buf = Buffer.isBuffer(imageBuffer) ? imageBuffer : Buffer.from(imageBuffer);
+  const inputImage = sharp(buf);
+  const inputMeta = await inputImage.metadata();
+
+  let pipeline = inputImage.withExif(exifPayloadFor(metadata));
 
   if (inputMeta.format === 'jpeg') {
     pipeline = pipeline.jpeg({ quality: 95 });
@@ -354,6 +407,29 @@ export async function injectMetadata(
   }
 
   return await pipeline.toBuffer();
+}
+
+export type ExportImageFormat = 'png' | 'jpg' | 'webp';
+
+/**
+ * Encodes a master picture for delivery, in one pass, with EXIF and XMP metadata: PNG at 16 bits
+ * per channel, JPEG at quality 95 without chroma subsampling, or WebP at quality 95. The pixel
+ * size is the master's.
+ */
+export async function encodeExportImage(
+  masterBuffer: Buffer | Uint8Array,
+  format: ExportImageFormat,
+  metadata: ImageMetadataPayload
+): Promise<Buffer> {
+  const buf = Buffer.isBuffer(masterBuffer) ? masterBuffer : Buffer.from(masterBuffer);
+  const base = sharp(buf).removeAlpha().withExif(exifPayloadFor(metadata)).withXmp(buildXmpPacket(metadata));
+  if (format === 'png') {
+    return base.toColourspace('rgb16').png({ compressionLevel: 6 }).toBuffer();
+  }
+  if (format === 'jpg') {
+    return base.jpeg({ quality: 95, mozjpeg: true, chromaSubsampling: '4:4:4' }).toBuffer();
+  }
+  return base.webp({ quality: 95 }).toBuffer();
 }
 
 export interface ConvertImageOptions {

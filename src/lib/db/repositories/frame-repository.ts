@@ -128,36 +128,39 @@ export async function updateFrameApproval(
   });
 }
 
+/**
+ * Moves frames of one grid to new slots in a single transaction. Every frame id must belong to
+ * `gridId`; a frame of another grid (or an unknown id) aborts the whole move.
+ */
 export async function reorderGridFrames(
   gridId: string,
   newOrder: Array<{ frameId: string; newFrameIndex: number; newCoordinate: string }>
 ) {
   return prisma.$transaction(async (tx) => {
-    // Step 1: temporarily shift frameIndex to negative values to avoid unique constraint collisions
+    // Step 1: park the moving frames on negative indexes so the (gridId, frameIndex) unique
+    // constraint cannot collide while they change places
     for (let i = 0; i < newOrder.length; i++) {
-      const item = newOrder[i];
-      await tx.gridFrame.update({
-        where: { id: item.frameId },
-        data: {
-          frameIndex: -(i + 100),
-        },
+      const parked = await tx.gridFrame.updateMany({
+        where: { id: newOrder[i].frameId, gridId },
+        data: { frameIndex: -(i + 100) },
       });
+      if (parked.count !== 1) {
+        throw new Error(`Frame "${newOrder[i].frameId}" does not belong to grid "${gridId}"`);
+      }
     }
 
     // Step 2: assign target frameIndex and coordinate
-    const updated = [];
     for (const item of newOrder) {
-      const frame = await tx.gridFrame.update({
-        where: { id: item.frameId },
-        data: {
-          frameIndex: item.newFrameIndex,
-          gridCoordinate: item.newCoordinate,
-        },
+      await tx.gridFrame.updateMany({
+        where: { id: item.frameId, gridId },
+        data: { frameIndex: item.newFrameIndex, gridCoordinate: item.newCoordinate },
       });
-      updated.push(frame);
     }
 
-    return updated.sort((a, b) => a.frameIndex - b.frameIndex);
+    return tx.gridFrame.findMany({
+      where: { gridId, id: { in: newOrder.map((item) => item.frameId) } },
+      orderBy: { frameIndex: "asc" },
+    });
   });
 }
 

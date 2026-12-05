@@ -1,4 +1,4 @@
-export type AIProviderName = "fal" | "replicate" | "mock";
+export type AIProviderName = "fal" | "replicate";
 
 export type AIOperation =
   | "tile_image"
@@ -15,6 +15,8 @@ export interface CircuitBreakerConfig {
   failureThreshold?: number;
   resetTimeoutMs?: number;
   halfOpenMaxAttempts?: number;
+  /** Longest time a call waits for a half-open trial call to report back before it is skipped. */
+  probeWaitTimeoutMs?: number;
 }
 
 export interface CircuitBreakerStats {
@@ -60,10 +62,15 @@ export interface UpscaleTileOptions {
   imageUrl: string;
   scaleFactor?: number;
   resolutionTier?: "1K" | "2K" | "4K";
+  /** Face restoration. Replicate real-esrgan has an input for it; Fal clarity-upscaler has none. */
   faceEnhance?: boolean;
   prompt?: string;
   negativePrompt?: string;
   guidanceScale?: number;
+  /** Denoise strength, 0 to 1: how much new detail the model may invent (Fal `creativity`). */
+  creativity?: number;
+  /** ControlNet tile strength, 0 to 1: how closely the result follows the source (Fal `resemblance`). */
+  resemblance?: number;
   model?: string;
   projectId?: string | null;
   fetchFn?: typeof fetch;
@@ -85,11 +92,11 @@ export interface UpscaleTileResult {
 // 3. Masked Inpainting (tile_inpaint)
 // ---------------------------------------------------------------------------
 export interface InpaintTileOptions {
+  /** The picture to edit. */
   imageUrl: string;
+  /** Same size as the picture; white is repainted, black is kept. Soften its edge before the call if wanted. */
   maskUrl: string;
   prompt: string;
-  negativePrompt?: string;
-  maskBlurPx?: number;
   seed?: number;
   model?: string;
   projectId?: string | null;
@@ -152,9 +159,11 @@ export interface GenerateVideoOptions {
   startImageUrl: string;
   endImageUrl?: string;
   prompt?: string;
+  negativePrompt?: string;
+  /** Seconds asked of the model. Kling renders 5 or 10; anything under 10 is sent as 5. */
   durationSeconds?: number;
-  motionBucketId?: number;
-  fps?: number;
+  /** How closely the model follows the prompt, 0 to 1 (Fal Kling `cfg_scale`). */
+  cfgScale?: number;
   model?: string;
   projectId?: string | null;
   fetchFn?: typeof fetch;
@@ -197,6 +206,8 @@ export interface GenerateFoleyResult {
 // ---------------------------------------------------------------------------
 export interface AIProviderAdapter {
   readonly name: AIProviderName;
+  /** True when the credentials this adapter needs are present. Unconfigured adapters are never called. */
+  isConfigured(): boolean;
   generateImage(options: GenerateImageOptions): Promise<GenerateImageResult>;
   upscaleTile(options: UpscaleTileOptions): Promise<UpscaleTileResult>;
   inpaintTile(options: InpaintTileOptions): Promise<InpaintTileResult>;

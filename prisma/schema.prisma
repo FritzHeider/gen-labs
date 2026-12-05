@@ -37,6 +37,7 @@ model GridGeneration {
   customLutUrl      String?
   aspectRatio       String               @default("16:9")
   assetTokenIds     String               @default("[]")
+  assetPresenceJson String               @default("[]") // JSON array of { assetId, frames: number[] }
   globalStyleJson   String
   compositeGridUrl  String?
   status            String               @default("completed")
@@ -117,8 +118,9 @@ model VideoTransition {
   includeFoley    Boolean    @default(false)
   foleyPrompt     String?
   directorJson    String
+  renderJson      String     @default("{}") // what was rendered: request key, source pictures, motion, provider, clip size
   videoUrl        String
-  status          String     @default("completed")
+  status          String     @default("completed") // "generating" | "completed" | "failed"
   createdAt       DateTime   @default(now())
 }
 

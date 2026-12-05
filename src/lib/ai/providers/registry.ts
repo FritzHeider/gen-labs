@@ -2,7 +2,7 @@ import { logProviderUsage } from "@/lib/db/repositories/telemetry-repository";
 import { CircuitBreaker } from "./circuit-breaker";
 import { FalProviderAdapter } from "./fal-adapter";
 import { ReplicateProviderAdapter } from "./replicate-adapter";
-import { MockProviderAdapter } from "./mock-adapter";
+import { AIProviderEndpointError, AIProviderNotConfiguredError } from "../errors";
 import {
   AIOperation,
   AIProviderAdapter,
@@ -27,53 +27,28 @@ import {
   UpscaleTileResult,
 } from "./types";
 
+const IMAGE_KEY_VARIABLES = ["FAL_KEY", "REPLICATE_API_TOKEN"];
+
 export interface AIProviderRegistryOptions {
   circuitBreakerConfig?: CircuitBreakerConfig;
   falAdapter?: AIProviderAdapter;
   replicateAdapter?: AIProviderAdapter;
-  mockAdapter?: AIProviderAdapter;
 }
 
 export class AIProviderRegistry {
   private readonly circuitBreaker: CircuitBreaker;
   private readonly falAdapter: AIProviderAdapter;
   private readonly replicateAdapter: AIProviderAdapter;
-  private readonly mockAdapter: AIProviderAdapter;
-  private forceMock: boolean | null = null;
 
   constructor(options?: AIProviderRegistryOptions) {
     this.circuitBreaker = new CircuitBreaker(options?.circuitBreakerConfig);
     this.falAdapter = options?.falAdapter ?? new FalProviderAdapter();
     this.replicateAdapter = options?.replicateAdapter ?? new ReplicateProviderAdapter();
-    this.mockAdapter = options?.mockAdapter ?? new MockProviderAdapter();
   }
 
-  /**
-   * Override mock mode dynamically (useful in tests).
-   */
-  public setMockMode(enabled: boolean | null): void {
-    this.forceMock = enabled;
-  }
-
-  /**
-   * Determine whether mock provider should be used.
-   */
-  public shouldUseMock(hasFetchFn = false): boolean {
-    if (this.forceMock !== null) {
-      return this.forceMock;
-    }
-    if (process.env.MOCK_AI_PROVIDERS === "true") {
-      return true;
-    }
-    // If running in test mode and no custom fetchFn was injected, default to mock if keys are missing
-    if (
-      process.env.NODE_ENV === "test" &&
-      !hasFetchFn &&
-      (!process.env.FAL_KEY || !process.env.REPLICATE_API_TOKEN)
-    ) {
-      return true;
-    }
-    return false;
+  /** True when at least one image provider has its credentials set. */
+  public isConfigured(): boolean {
+    return this.falAdapter.isConfigured() || this.replicateAdapter.isConfigured();
   }
 
   public getCircuitBreaker(): CircuitBreaker {
@@ -86,8 +61,6 @@ export class AIProviderRegistry {
         return this.falAdapter;
       case "replicate":
         return this.replicateAdapter;
-      case "mock":
-        return this.mockAdapter;
     }
   }
 
@@ -111,39 +84,27 @@ export class AIProviderRegistry {
     options: TOpts,
     run: (adapter: AIProviderAdapter) => Promise<TRes>
   ): Promise<TRes> {
-    const hasFetchFn = typeof options.fetchFn === "function";
-
-    // 1. Check if mock adapter should handle this directly
-    if (options.preferredProvider === "mock" || this.shouldUseMock(hasFetchFn)) {
-      const result = await run(this.mockAdapter);
-      try {
-        await logProviderUsage({
-          projectId: options.projectId,
-          operation,
-          provider: "mock",
-          latencyMs: result.latencyMs,
-          estimatedUsd: result.estimatedUsd,
-          success: true,
-        });
-      } catch {
-        // Silently tolerate db telemetry failure in offline/disconnected mode
-      }
-      return result;
-    }
-
-    // 2. Determine ordered candidate list
-    const candidateAdapters: AIProviderAdapter[] =
+    // Providers without credentials are left out entirely: they are not called, do not count
+    // against their circuit breaker and leave no telemetry row.
+    const orderedAdapters: AIProviderAdapter[] =
       options.preferredProvider === "replicate"
         ? [this.replicateAdapter, this.falAdapter]
         : [this.falAdapter, this.replicateAdapter];
+    const candidateAdapters = orderedAdapters.filter((adapter) => adapter.isConfigured());
+
+    if (candidateAdapters.length === 0) {
+      throw new AIProviderNotConfiguredError("image", IMAGE_KEY_VARIABLES);
+    }
 
     const errors: ProviderErrorDetail[] = [];
 
     for (const adapter of candidateAdapters) {
       const providerName = adapter.name;
 
-      // Check circuit breaker status
-      if (!this.circuitBreaker.canExecute(providerName)) {
+      // Ask the circuit breaker. While another call is the trial call of a half-open circuit
+      // this waits for its outcome instead of being refused.
+      const permit = await this.circuitBreaker.acquire(providerName);
+      if (!permit) {
         errors.push({
           provider: providerName,
           error: new CircuitBreakerOpenError(providerName),
@@ -154,10 +115,41 @@ export class AIProviderRegistry {
 
       const attemptStart = performance.now();
       try {
-        const result = await run(adapter);
-        const latencyMs = result.latencyMs || Math.round(performance.now() - attemptStart);
+        let result: TRes;
+        try {
+          result = await run(adapter);
+        } catch (err) {
+          // A broken base URL setting is our own misconfiguration: it says nothing about the
+          // provider's health, so it does not touch the circuit breaker or the usage log.
+          if (err instanceof AIProviderEndpointError) {
+            permit.release();
+            throw err;
+          }
+          const latencyMs = Math.round(performance.now() - attemptStart);
+          permit.failure(err);
 
-        this.circuitBreaker.recordSuccess(providerName);
+          try {
+            await logProviderUsage({
+              projectId: options.projectId,
+              operation,
+              provider: providerName,
+              latencyMs,
+              estimatedUsd: 0,
+              success: false,
+            });
+          } catch {
+            // Ignore telemetry DB errors on failed provider
+          }
+
+          errors.push({
+            provider: providerName,
+            error: err instanceof Error ? err : new Error(String(err)),
+          });
+          continue;
+        }
+
+        const latencyMs = result.latencyMs || Math.round(performance.now() - attemptStart);
+        permit.success();
 
         try {
           await logProviderUsage({
@@ -173,27 +165,10 @@ export class AIProviderRegistry {
         }
 
         return result;
-      } catch (err) {
-        const latencyMs = Math.round(performance.now() - attemptStart);
-        this.circuitBreaker.recordFailure(providerName, err);
-
-        try {
-          await logProviderUsage({
-            projectId: options.projectId,
-            operation,
-            provider: providerName,
-            latencyMs,
-            estimatedUsd: 0,
-            success: false,
-          });
-        } catch {
-          // Ignore telemetry DB errors on failed provider
-        }
-
-        errors.push({
-          provider: providerName,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
+      } finally {
+        // Whatever path left the attempt, the permit is given back (a no-op once reported), so
+        // a trial call can never leave the circuit half-open with its slot taken.
+        permit.release();
       }
     }
 
@@ -249,6 +224,18 @@ export class AIProviderRegistry {
 
 // Global Singleton Instance
 export const aiRegistry = new AIProviderRegistry();
+
+/** True when at least one image provider has its credentials set. */
+export function isImageProviderConfigured(): boolean {
+  return aiRegistry.isConfigured();
+}
+
+/** Throws `AIProviderNotConfiguredError` when no image provider has its credentials set. */
+export function assertImageProviderConfigured(): void {
+  if (!aiRegistry.isConfigured()) {
+    throw new AIProviderNotConfiguredError("image", IMAGE_KEY_VARIABLES);
+  }
+}
 
 export function getCircuitBreaker(): CircuitBreaker {
   return aiRegistry.getCircuitBreaker();

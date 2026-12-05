@@ -265,6 +265,79 @@ describe("Task 2.1: Verbatim V2 LLM Director Prompts & Strict Zod Schemas", () =
       expect(prompt).toContain("Specific Aperture: f/1.4");
       expect(prompt).toContain("Regenerate ONLY Frame 5");
     });
+
+    it("adds the branched ideation block with the source frame and the parent's style anchor", () => {
+      const prompt = buildGridDirectorPrompt({
+        user_prompt: "Closer on the hands",
+        reference_image: "/media/grids/p/frame_3.webp",
+        anchor_slot: 1,
+        branch_source: {
+          parent_frame_index: 3,
+          parent_user_prompt: "Lighthouse keeper in a storm",
+          shot_type: "Dynamic Low-Angle Shot",
+          lens_and_camera: "35mm prime, f/2.8",
+          generation_prompt: "Low-angle shot of the keeper",
+          parent_style_anchor: { subject_dna: "Keeper in oilskin", lighting_and_lut: "Storm light" },
+        },
+      });
+      expect(prompt).toContain("*** SPECIAL MODE: BRANCHED IDEATION ***");
+      expect(prompt).toContain("This grid expands Frame 3 of an earlier grid.");
+      expect(prompt).toContain("Anchor Slot: Frame 1");
+      expect(prompt).toContain('Concept of the earlier grid: "Lighthouse keeper in a storm"');
+      expect(prompt).toContain("  shot_type: Dynamic Low-Angle Shot");
+      expect(prompt).toContain("  generation_prompt: Low-angle shot of the keeper");
+      expect(prompt).toContain("  subject_dna: Keeper in oilskin");
+      expect(prompt).toContain("  lighting_and_lut: Storm light");
+      expect(prompt).not.toContain("environment_dna:");
+      expect(prompt).toContain("The other 8 frames are new, deeper angles");
+      expect(prompt).not.toContain("PINBOARD");
+      expect(prompt).not.toContain("Generate all 9 production-ready frames");
+    });
+
+    it("adds the pinboard block with the pinned frames, source concepts and the open slots", () => {
+      const prompt = buildGridDirectorPrompt({
+        user_prompt: "Best of the storm",
+        pinboard_context: {
+          pinned_frames: [
+            { frame_index: 2, shot_type: "Macro", lens_and_camera: "100mm", generation_prompt: "Rope detail" },
+            { frame_index: 1, shot_type: "Wide", lens_and_camera: "24mm", generation_prompt: "Harbour wide" },
+          ],
+          source_style_anchors: [{ subject_dna: "Keeper" }, { environment_dna: "Harbour" }, {}],
+          source_prompts: ["Grid A", " ", "Grid B"],
+        },
+      });
+      expect(prompt).toContain("*** SPECIAL MODE: PINBOARD BEST-OF GRID ***");
+      expect(prompt).toContain("Pinned frames: 2.");
+      expect(prompt.indexOf("- Frame 1 (fixed): Wide (24mm) — Harbour wide")).toBeLessThan(
+        prompt.indexOf("- Frame 2 (fixed): Macro (100mm) — Rope detail")
+      );
+      expect(prompt).toContain('- "Grid A"\n- "Grid B"');
+      expect(prompt).toContain("Style anchor of source grid 1:\n  subject_dna: Keeper");
+      expect(prompt).toContain("Style anchor of source grid 2:\n  environment_dna: Harbour");
+      expect(prompt).not.toContain("Style anchor of source grid 3");
+      expect(prompt).toContain("Frames 3, 4, 5, 6, 7, 8, 9 are new shots");
+      expect(prompt).not.toContain("BRANCHED IDEATION");
+    });
+
+    it("an ordinary request carries neither special block", () => {
+      const prompt = buildGridDirectorPrompt({ user_prompt: "Plain grid" });
+      expect(prompt).not.toContain("SPECIAL MODE");
+      expect(prompt).toContain("Generate all 9 production-ready frames");
+    });
+
+    it("refuses a pinboard context with no pinned frame or with all nine", () => {
+      const frame = (index: number) => ({ frame_index: index, shot_type: "s", lens_and_camera: "l", generation_prompt: "g" });
+      const context = (count: number) => ({
+        pinboard_context: {
+          pinned_frames: Array.from({ length: count }, (_, idx) => frame(idx + 1)),
+          source_style_anchors: [],
+          source_prompts: [],
+        },
+      });
+      expect(() => buildGridDirectorPrompt(context(0))).toThrow();
+      expect(() => buildGridDirectorPrompt(context(9))).toThrow();
+      expect(() => buildGridDirectorPrompt(context(8))).not.toThrow();
+    });
   });
 
   describe("Upscale Director Schema & Prompt Builder", () => {

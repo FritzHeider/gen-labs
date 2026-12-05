@@ -1,0 +1,233 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+
+/** Frame rate of every clip the app stores. */
+export const CLIP_FPS = 24;
+/** Shortest source clip accepted. */
+export const MIN_SOURCE_CLIP_SECONDS = 1;
+
+const FFMPEG_TIMEOUT_MS = 180_000;
+const MAX_LOG_BYTES = 16 * 1024 * 1024;
+
+export class VideoClipError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VideoClipError";
+  }
+}
+
+export interface VideoProbe {
+  width: number;
+  height: number;
+  /** Frames per second: decoded frames over the container duration. */
+  fps: number;
+  durationSeconds: number;
+  /** Frames of the first video stream, counted by decoding it. */
+  frames: number;
+  hasAudio: boolean;
+}
+
+interface FfmpegRun {
+  ok: boolean;
+  log: string;
+}
+
+/** Runs the bundled ffmpeg; resolves also on a non-zero exit, with what it wrote to stderr. */
+function runFfmpeg(args: string[]): Promise<FfmpegRun> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      ffmpegInstaller.path,
+      ["-hide_banner", "-nostdin", ...args],
+      { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: MAX_LOG_BYTES, encoding: "utf8" },
+      (error, _stdout, stderr) => {
+        if (error && typeof (error as NodeJS.ErrnoException).code === "string") {
+          // The binary could not be started (ENOENT, EACCES) or the log overflowed
+          reject(new VideoClipError(`ffmpeg could not be run (${(error as NodeJS.ErrnoException).code})`));
+          return;
+        }
+        if (error && error.killed) {
+          reject(new VideoClipError(`ffmpeg did not finish within ${FFMPEG_TIMEOUT_MS / 1000} s`));
+          return;
+        }
+        resolve({ ok: !error, log: stderr });
+      }
+    );
+  });
+}
+
+async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(path.join(tmpdir(), "gridforge-clip-"));
+  try {
+    return await run(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function lastLine(log: string): string {
+  const lines = log.split(/\r?\n|\r/).map((line) => line.trim()).filter(Boolean);
+  return (lines[lines.length - 1] ?? "no output").slice(0, 200);
+}
+
+async function probeFile(inputPath: string): Promise<VideoProbe> {
+  // There is no ffprobe in the installer package: decode the first video stream to a null output
+  // and read ffmpeg's own report.
+  const { ok, log } = await runFfmpeg(["-i", inputPath, "-map", "0:v:0", "-f", "null", "-"]);
+  const inputPart = log.split(/^Output #0/m)[0];
+  const format = inputPart.match(/^Input #0, ([^\s]+),/m)?.[1] ?? "";
+  if (!format) {
+    throw new VideoClipError("the file is not a video ffmpeg can read");
+  }
+  if (/(^|,)(png_pipe|jpeg_pipe|webp_pipe|bmp_pipe|gif|image2|tiff_pipe|svg_pipe)(,|$)/.test(format)) {
+    throw new VideoClipError(`the file is a picture (${format.replace(/,$/, "")}), not a video`);
+  }
+  const videoLine = inputPart.match(/^\s*Stream #0:\d+.*: Video: .*$/m)?.[0];
+  if (!videoLine) {
+    throw new VideoClipError("the file has no video stream");
+  }
+  if (!ok) {
+    throw new VideoClipError(`the video stream could not be decoded (${lastLine(log)})`);
+  }
+  const size = videoLine.match(/, (\d{2,5})x(\d{2,5})[\s,]/);
+  const frames = Number([...log.matchAll(/frame=\s*(\d+)/g)].pop()?.[1] ?? 0);
+  const durationMatch = inputPart.match(/Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (!size || frames < 1 || !durationMatch) {
+    throw new VideoClipError("the size, length or frame count of the video could not be read");
+  }
+  const durationSeconds = Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3]);
+  if (!(durationSeconds >= MIN_SOURCE_CLIP_SECONDS)) {
+    throw new VideoClipError(`the video is shorter than ${MIN_SOURCE_CLIP_SECONDS} s (${durationSeconds.toFixed(2)} s)`);
+  }
+  return {
+    width: Number(size[1]),
+    height: Number(size[2]),
+    fps: Math.round((frames / durationSeconds) * 1000) / 1000,
+    durationSeconds,
+    frames,
+    hasAudio: /^\s*Stream #0:\d+.*: Audio: /m.test(inputPart),
+  };
+}
+
+/**
+ * Size, length and frame count of a video file. Throws `VideoClipError` when the bytes are not a
+ * video, have no video stream, cannot be decoded, or run for less than 1 s.
+ */
+export function probeVideo(bytes: Buffer): Promise<VideoProbe> {
+  if (bytes.byteLength === 0) {
+    return Promise.reject(new VideoClipError("the file is empty"));
+  }
+  return withTempDir(async (dir) => {
+    const inputPath = path.join(dir, "input.bin");
+    await writeFile(inputPath, bytes);
+    return probeFile(inputPath);
+  });
+}
+
+export interface NormalisedClip {
+  bytes: Buffer;
+  width: number;
+  height: number;
+  fps: number;
+  durationSeconds: number;
+  frames: number;
+  /** What the source clip was, before it was retimed and re-encoded. */
+  source: VideoProbe;
+}
+
+/**
+ * Re-encodes a clip to the one form the app stores: MP4, H.264 yuv420p, 24 fps, even dimensions,
+ * no audio, `moov` atom first, and exactly `durationSeconds` long.
+ *
+ * The clip is retimed, not cut: its first frame stays the first and its last frame becomes the
+ * last, so a 5 s provider clip stored as a 3 s transition still ends on the end keyframe.
+ */
+export function normaliseClip(bytes: Buffer, options: { durationSeconds: number }): Promise<NormalisedClip> {
+  const targetFrames = Math.round(options.durationSeconds * CLIP_FPS);
+  if (!Number.isFinite(targetFrames) || targetFrames < 2) {
+    return Promise.reject(new VideoClipError("the clip length asked for is too short"));
+  }
+  return withTempDir(async (dir) => {
+    const inputPath = path.join(dir, "input.bin");
+    const outputPath = path.join(dir, "clip.mp4");
+    await writeFile(inputPath, bytes);
+    const source = await probeFile(inputPath);
+    if (source.frames < 2) {
+      throw new VideoClipError("the video has a single frame");
+    }
+
+    // Place source frame i at i × step, so the first frame is at 0 and the last exactly on the
+    // last output frame; the fps filter then fills the 24 fps grid in between. The frame count
+    // comes from decoding, so this does not depend on the container's stated rate or length
+    // (frames of a variable-rate source are spaced evenly).
+    // The last frame is repeated behind the end and `-frames:v` cuts at the exact count, because
+    // the fps filter of the bundled ffmpeg may drop the final frame of its input.
+    const step = (targetFrames - 1) / CLIP_FPS / (source.frames - 1);
+    const filter = [
+      `loop=loop=${CLIP_FPS}:size=1:start=${source.frames - 1}`,
+      `setpts=N*${step.toFixed(9)}/TB`,
+      `fps=${CLIP_FPS}`,
+      "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      "format=yuv420p",
+    ].join(",");
+
+    const run = await runFfmpeg([
+      "-y",
+      "-i", inputPath,
+      "-map", "0:v:0",
+      "-vf", filter,
+      "-an",
+      "-c:v", "libx264",
+      "-preset", "veryfast",
+      "-crf", "18",
+      "-r", String(CLIP_FPS),
+      "-frames:v", String(targetFrames),
+      "-movflags", "+faststart",
+      outputPath,
+    ]);
+    if (!run.ok) {
+      throw new VideoClipError(`the clip could not be re-encoded (${lastLine(run.log)})`);
+    }
+
+    const result = await probeFile(outputPath);
+    if (result.frames !== targetFrames) {
+      throw new VideoClipError(
+        `the re-encoded clip has ${result.frames} frames instead of ${targetFrames}`
+      );
+    }
+    return {
+      bytes: await readFile(outputPath),
+      width: result.width,
+      height: result.height,
+      fps: CLIP_FPS,
+      durationSeconds: targetFrames / CLIP_FPS,
+      frames: result.frames,
+      source,
+    };
+  });
+}
+
+/** The first or the last frame of a clip as a JPEG. */
+export function extractFrame(bytes: Buffer, which: "first" | "last"): Promise<Buffer> {
+  return withTempDir(async (dir) => {
+    const inputPath = path.join(dir, "input.bin");
+    const outputPath = path.join(dir, "frame.jpg");
+    await writeFile(inputPath, bytes);
+    const args =
+      which === "first"
+        ? ["-y", "-i", inputPath, "-map", "0:v:0", "-frames:v", "1", "-q:v", "2", outputPath]
+        : // Decode the last half second and keep overwriting the picture: the last frame remains
+          ["-y", "-sseof", "-0.5", "-i", inputPath, "-map", "0:v:0", "-q:v", "2", "-update", "1", outputPath];
+    const run = await runFfmpeg(args);
+    if (!run.ok) {
+      throw new VideoClipError(`the ${which} frame could not be read (${lastLine(run.log)})`);
+    }
+    try {
+      return await readFile(outputPath);
+    } catch {
+      throw new VideoClipError(`the ${which} frame could not be read (ffmpeg wrote no picture)`);
+    }
+  });
+}

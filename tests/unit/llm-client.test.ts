@@ -4,7 +4,6 @@ import {
   generateStructuredCompletion,
   extractStyleDna,
   cleanJsonString,
-  getDeterministicMockResponse,
 } from "@/lib/ai/llm-client";
 import {
   StyleDnaSchema,
@@ -13,6 +12,10 @@ import {
   STYLE_DNA_SYSTEM_PROMPT,
 } from "@/lib/ai/prompts";
 import { prisma } from "@/lib/db/prisma";
+import { AIProviderEndpointError, AIProviderNotConfiguredError, LlmProvidersFailedError } from "@/lib/ai/errors";
+import { DEFAULT_LLM_TIMEOUT_MS, getLlmTimeoutMs } from "@/lib/ai/deadline";
+import { STYLE_DNA_FIXTURE } from "../support/llm-fixtures";
+import { clearProviderEnv, useProviderStub } from "../support/provider-env";
 import { createProject } from "@/lib/db/repositories/project-repository";
 
 describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
@@ -26,6 +29,8 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
     process.env = { ...originalEnv };
     vi.restoreAllMocks();
   });
+
+  const providerStub = useProviderStub({ configure: false });
 
   describe("Style DNA System Prompt & Schemas", () => {
     it("verifies STYLE_DNA_SYSTEM_PROMPT contains all required extraction directives", () => {
@@ -127,7 +132,7 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
       process.env.OPENAI_API_KEY = "sk-test-openai-key";
       delete process.env.ANTHROPIC_API_KEY;
 
-      const mockDna = getDeterministicMockResponse(StyleDnaSchema, "StyleDna");
+      const mockDna = StyleDnaSchema.parse(STYLE_DNA_FIXTURE);
 
       let capturedUrl = "";
       let capturedBody: any = null;
@@ -184,7 +189,7 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
       process.env.OPENAI_API_KEY = "sk-test-openai-key";
       process.env.ANTHROPIC_API_KEY = "sk-ant-test-key";
 
-      const mockDna = getDeterministicMockResponse(StyleDnaSchema, "StyleDna");
+      const mockDna = StyleDnaSchema.parse(STYLE_DNA_FIXTURE);
 
       let openAiAttempts = 0;
       let anthropicAttempts = 0;
@@ -244,43 +249,339 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
     });
   });
 
-  describe("Deterministic Mock / Offline Mode", () => {
-    it("returns schema-valid mock data when no API keys are present", async () => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.ANTHROPIC_API_KEY;
-      process.env.MOCK_LLM = "true";
+  describe("No provider configured", () => {
+    it("throws AIProviderNotConfiguredError before any call and writes no usage row", async () => {
+      clearProviderEnv();
+      const fetchFn = vi.fn();
+      const project = await createProject({ title: "Unconfigured LLM Test" });
 
-      const result = await extractStyleDna({
-        imageUrl: "https://example.com/asset.png",
-        userNotes: "Test note",
+      const attempt = extractStyleDna(
+        { imageUrl: "https://example.com/asset.png", userNotes: "Test note", projectId: project.id },
+        { fetchFn: fetchFn as unknown as typeof fetch }
+      );
+      await expect(attempt).rejects.toBeInstanceOf(AIProviderNotConfiguredError);
+      await expect(attempt).rejects.toMatchObject({
+        message: "No LLM provider is configured: set OPENAI_API_KEY or ANTHROPIC_API_KEY",
+        missing: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
       });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(await prisma.providerUsageLog.count({ where: { projectId: project.id } })).toBe(0);
+    });
 
-      expect(result.provider).toBe("mock");
-      expect(result.data.color_palette).toHaveLength(5);
-      expect(result.data.confidence_score).toBeGreaterThan(0.9);
-      expect(result.data.suggested_cube_lut).toBe("Kodak Portra 400");
+    it("has no offline fallback: MOCK_LLM and NODE_ENV=test change nothing", async () => {
+      clearProviderEnv();
+      process.env.MOCK_LLM = "true";
+      await expect(extractStyleDna({ imageUrl: "https://example.com/asset.png" })).rejects.toBeInstanceOf(
+        AIProviderNotConfiguredError
+      );
+    });
+
+    it("throws LlmProvidersFailedError with each provider's error when all configured providers fail", async () => {
+      Object.assign(process.env, providerStub().env());
+      providerStub().fail({ provider: "openai", status: 500 });
+      providerStub().fail({ provider: "anthropic", status: 500 });
+      const attempt = extractStyleDna({ imageUrl: "https://example.com/asset.png" });
+      await expect(attempt).rejects.toBeInstanceOf(LlmProvidersFailedError);
+      await expect(attempt).rejects.toMatchObject({
+        providerErrors: [expect.stringContaining("OpenAI HTTP 500"), expect.stringContaining("Anthropic HTTP 500")],
+      });
     });
   });
 
-  describe("Telemetry Logging", () => {
-    it("logs provider call to providerUsageLog table", async () => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.ANTHROPIC_API_KEY;
-      process.env.MOCK_LLM = "true";
-
+  describe("Base URL override and telemetry", () => {
+    it("calls the configured OpenAI base URL (trailing slash tolerated) and logs the call", async () => {
+      Object.assign(process.env, providerStub().env());
+      process.env.OPENAI_BASE_URL = `${providerStub().url}/openai/v1/`;
       const project = await createProject({ title: "Telemetry Style Test" });
 
-      await extractStyleDna({
+      const result = await extractStyleDna({
         imageUrl: "https://example.com/hero.png",
         projectId: project.id,
       });
 
-      const log = await prisma.providerUsageLog.findFirst({
-        where: { projectId: project.id },
+      expect(result.provider).toBe("openai");
+      expect(result.model).toBe("gpt-4o");
+      expect(result.data).toEqual(StyleDnaSchema.parse(STYLE_DNA_FIXTURE));
+      expect(result.estimatedUsd).toBeCloseTo(1200 * 0.0000025 + 900 * 0.00001, 6);
+      expect(providerStub().requests.map((r) => [r.path, r.status, r.authorized])).toEqual([
+        ["/openai/v1/chat/completions", 200, true],
+      ]);
+
+      const logs = await prisma.providerUsageLog.findMany({ where: { projectId: project.id } });
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({ operation: "style_dna", provider: "openai", success: true });
+    });
+
+    it("uses Anthropic when it is preferred, over its own base URL", async () => {
+      Object.assign(process.env, providerStub().env());
+      const result = await extractStyleDna(
+        { imageUrl: "https://example.com/hero.png" },
+        { preferredProvider: "anthropic" }
+      );
+      expect(result.provider).toBe("anthropic");
+      expect(providerStub().requests.map((r) => r.path)).toEqual(["/anthropic/v1/messages"]);
+    });
+  });
+
+  describe("Request deadline (fix:llm-request-timeout)", () => {
+    const AnswerSchema = z.object({ ok: z.boolean() });
+    type FetchInit = Parameters<typeof fetch>[1];
+
+    /** Like fetch on a dead connection: settles only when the signal aborts, with the abort reason. */
+    const hangUntilAborted = (init: FetchInit) =>
+      new Promise<never>((_, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => reject(signal.reason));
       });
-      expect(log).toBeDefined();
-      expect(log?.operation).toBe("style_dna");
-      expect(log?.provider).toBe("mock");
+    const openAiAnswer = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: '{"ok":true}' } }],
+        usage: { prompt_tokens: 100, completion_tokens: 10 },
+      }),
+    });
+    const anthropicAnswer = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: [{ text: '{"ok":true}' }], usage: { input_tokens: 100, output_tokens: 10 } }),
+    });
+    const complete = (fetchFn: unknown, projectId?: string) =>
+      generateStructuredCompletion({
+        systemPrompt: "System",
+        userPrompt: "User",
+        schema: AnswerSchema,
+        operation: "deadline_test",
+        projectId,
+        fetchFn: fetchFn as typeof fetch,
+      });
+    const usageRows = (projectId: string) =>
+      prisma.providerUsageLog.findMany({ where: { projectId }, orderBy: { createdAt: "asc" } });
+
+    beforeEach(() => {
+      process.env.OPENAI_API_KEY = "sk-test-openai-key";
+      process.env.ANTHROPIC_API_KEY = "sk-ant-test-key";
+      delete process.env.LLM_TIMEOUT_MS;
+    });
+
+    it("has a 90 s default and ignores LLM_TIMEOUT_MS values that are not a positive integer", () => {
+      expect(DEFAULT_LLM_TIMEOUT_MS).toBe(90_000);
+      expect(getLlmTimeoutMs()).toBe(90_000);
+      for (const bad of ["abc", "0", "-5", "1.5", "1e3", "", "   ", "5000ms", "Infinity"]) {
+        process.env.LLM_TIMEOUT_MS = bad;
+        expect(getLlmTimeoutMs(), `"${bad}"`).toBe(90_000);
+      }
+      process.env.LLM_TIMEOUT_MS = " 7000 ";
+      expect(getLlmTimeoutMs()).toBe(7000);
+      process.env.LLM_TIMEOUT_MS = "99999999999999";
+      expect(getLlmTimeoutMs()).toBe(2_147_483_647);
+    });
+
+    it("fails over to Anthropic when the OpenAI request never settles, and aborts that request", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const project = await createProject({ title: "LLM deadline failover" });
+      let openAiSignal: AbortSignal | undefined;
+      const fetchFn = vi.fn(async (url: unknown, init: FetchInit) => {
+        if (String(url).includes("openai.com")) {
+          openAiSignal = init?.signal ?? undefined;
+          return hangUntilAborted(init);
+        }
+        return anthropicAnswer();
+      });
+
+      const started = performance.now();
+      const result = await complete(fetchFn, project.id);
+      const elapsed = performance.now() - started;
+
+      expect(result.provider).toBe("anthropic");
+      expect(result.data).toEqual({ ok: true });
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(openAiSignal?.aborted).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(140);
+      expect(elapsed).toBeLessThan(2000);
+      expect((await usageRows(project.id)).map((row) => [row.provider, row.success])).toEqual([
+        ["openai", false],
+        ["anthropic", true],
+      ]);
+    });
+
+    it("fails over as well when the hung fetch ignores the abort signal", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (url: unknown) =>
+        String(url).includes("openai.com") ? new Promise<never>(() => undefined) : anthropicAnswer()
+      );
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("anthropic");
+    });
+
+    it("covers the body read: headers arrive but the body never does", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (url: unknown) =>
+        String(url).includes("openai.com")
+          ? { ok: true, status: 200, json: () => new Promise<never>(() => undefined) }
+          : anthropicAnswer()
+      );
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("anthropic");
+    });
+
+    it("throws LlmProvidersFailedError with both timeout texts after two deadlines when both hang", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      const fetchFn = vi.fn(async (_url: unknown, init: FetchInit) => hangUntilAborted(init));
+
+      const started = performance.now();
+      const error = await complete(fetchFn).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+
+      expect(error).toBeInstanceOf(LlmProvidersFailedError);
+      expect((error as LlmProvidersFailedError).providerErrors).toEqual([
+        "OpenAI: request timed out after 150 ms",
+        "Anthropic: request timed out after 150 ms",
+      ]);
+      expect(elapsed).toBeGreaterThanOrEqual(290);
+      expect(elapsed).toBeLessThan(2000);
+    });
+
+    it("fails after one deadline when only one provider is configured and it hangs", async () => {
+      process.env.LLM_TIMEOUT_MS = "150";
+      delete process.env.OPENAI_API_KEY;
+      const fetchFn = vi.fn(async (_url: unknown, init: FetchInit) => hangUntilAborted(init));
+
+      const started = performance.now();
+      const error = await complete(fetchFn).catch((e: unknown) => e);
+      const elapsed = performance.now() - started;
+
+      expect(error).toBeInstanceOf(LlmProvidersFailedError);
+      expect((error as LlmProvidersFailedError).providerErrors).toEqual(["Anthropic: request timed out after 150 ms"]);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(elapsed).toBeGreaterThanOrEqual(140);
+      expect(elapsed).toBeLessThan(290);
+    });
+
+    it("leaves a slow answer under the deadline alone", async () => {
+      process.env.LLM_TIMEOUT_MS = "2000";
+      const fetchFn = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return openAiAnswer();
+      });
+      const result = await complete(fetchFn);
+      expect(result.provider).toBe("openai");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("applies the default when LLM_TIMEOUT_MS is invalid: a call slower than the bad value still succeeds", async () => {
+      process.env.LLM_TIMEOUT_MS = "0";
+      const fetchFn = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return openAiAnswer();
+      });
+      expect((await complete(fetchFn)).provider).toBe("openai");
+    });
+
+    describe("usage rows (fix:llm-failed-latency)", () => {
+      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      it("records the measured time of an attempt that failed with an HTTP error, not a fixed 100 ms", async () => {
+        const project = await createProject({ title: "LLM failed latency: HTTP" });
+        const fetchFn = vi.fn(async (url: unknown) => {
+          if (String(url).includes("openai.com")) {
+            await sleep(30);
+            return { ok: false, status: 500, text: async () => "boom" };
+          }
+          return anthropicAnswer();
+        });
+        await complete(fetchFn, project.id);
+
+        const [failed, ok] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false, estimatedUsd: 0 });
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(20);
+        expect(failed.latencyMs).toBeLessThan(100);
+        expect(ok).toMatchObject({ provider: "anthropic", success: true });
+        expect(ok.latencyMs).toBeLessThan(100);
+      });
+
+      it("records about the deadline for an attempt that timed out, at no cost", async () => {
+        process.env.LLM_TIMEOUT_MS = "250";
+        const project = await createProject({ title: "LLM failed latency: timeout" });
+        const fetchFn = vi.fn(async (url: unknown, init: FetchInit) =>
+          String(url).includes("openai.com") ? hangUntilAborted(init) : anthropicAnswer()
+        );
+        await complete(fetchFn, project.id);
+
+        const [failed] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false, estimatedUsd: 0 });
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(240);
+        expect(failed.latencyMs).toBeLessThan(1000);
+      });
+
+      it("records the billed cost and the measured time when a 200 answer fails the schema", async () => {
+        const project = await createProject({ title: "LLM failed latency: schema" });
+        const fetchFn = vi.fn(async (url: unknown) => {
+          if (!String(url).includes("openai.com")) return anthropicAnswer();
+          await sleep(30);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{ message: { content: '{"ok":"not a boolean"}' } }],
+              usage: { prompt_tokens: 2000, completion_tokens: 500 },
+            }),
+          };
+        });
+        const result = await complete(fetchFn, project.id);
+        expect(result.provider).toBe("anthropic");
+
+        const [failed] = await usageRows(project.id);
+        expect(failed).toMatchObject({ provider: "openai", success: false });
+        expect(failed.estimatedUsd).toBeCloseTo(2000 * 0.0000025 + 500 * 0.00001, 6);
+        expect(failed.latencyMs).toBeGreaterThanOrEqual(20);
+        expect(failed.latencyMs).toBeLessThan(100);
+      });
+
+      it("charges nothing for a rejected 200 answer that carries no usage block, and keeps the error texts", async () => {
+        delete process.env.ANTHROPIC_API_KEY;
+        const project = await createProject({ title: "LLM failed latency: no usage" });
+        const answers = [
+          { choices: [{ message: { content: "" } }] },
+          { choices: [{ message: { content: "not json at all" } }] },
+        ];
+        const fetchFn = vi.fn(async () => ({ ok: true, status: 200, json: async () => answers.shift() }));
+
+        const empty = await complete(fetchFn, project.id).catch((e: unknown) => e);
+        expect((empty as LlmProvidersFailedError).providerErrors).toEqual(["OpenAI: OpenAI returned empty message content"]);
+        const notJson = await complete(fetchFn, project.id).catch((e: unknown) => e);
+        expect((notJson as LlmProvidersFailedError).providerErrors[0]).toMatch(/^OpenAI: .*JSON/);
+
+        expect((await usageRows(project.id)).map((row) => [row.success, row.estimatedUsd])).toEqual([
+          [false, 0],
+          [false, 0],
+        ]);
+      });
+
+      it("includes the body read in the latency of a successful call", async () => {
+        const project = await createProject({ title: "LLM success latency" });
+        const fetchFn = vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            await sleep(150);
+            return { choices: [{ message: { content: '{"ok":true}' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } };
+          },
+        }));
+        const result = await complete(fetchFn, project.id);
+
+        expect(result.latencyMs).toBeGreaterThanOrEqual(140);
+        const [row] = await usageRows(project.id);
+        expect(row).toMatchObject({ provider: "openai", success: true, latencyMs: result.latencyMs });
+        expect(row.estimatedUsd).toBeCloseTo(100 * 0.0000025 + 10 * 0.00001, 6);
+      });
+    });
+
+    it("still stops on a broken base URL setting instead of failing over", async () => {
+      process.env.OPENAI_BASE_URL = "not a url";
+      const fetchFn = vi.fn(async () => anthropicAnswer());
+      await expect(complete(fetchFn)).rejects.toBeInstanceOf(AIProviderEndpointError);
+      expect(fetchFn).not.toHaveBeenCalled();
     });
   });
 });
