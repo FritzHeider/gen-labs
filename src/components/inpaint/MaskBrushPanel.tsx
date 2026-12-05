@@ -3,18 +3,27 @@
 
 import React, { useCallback, useRef, useState } from "react";
 import { AlertCircle, Brush, Eraser, Loader2, Trash2, X } from "lucide-react";
+import { MASK_STROKE_STYLE } from "./mask-stroke";
 
 export const BRUSH_MIN_PX = 4;
 export const BRUSH_MAX_PX = 200;
 export const MASK_BLUR_MAX_PX = 64;
 export const EDIT_PROMPT_MAX_CHARS = 1000;
 
-/** Colour of painted strokes. The canvas pixels are opaque; the tint comes from the canvas opacity. */
-const STROKE_COLOUR = "rgb(244, 63, 94)";
+/**
+ * How the white, opaque mask strokes are shown over the tile: translucent, with a rose outline so the
+ * painted region can be told from the picture on light and on red tiles alike. Display only; the
+ * exported mask is not affected.
+ */
+const MASK_CANVAS_STYLE: React.CSSProperties = {
+  touchAction: "none",
+  opacity: 0.6,
+  filter: "drop-shadow(0 0 1px rgb(225, 29, 72)) drop-shadow(0 0 2px rgb(225, 29, 72))",
+};
 
 /** Body of `POST /api/grids/{gridId}/frames/{frameIndex}/inpaint` as the panel fills it. */
 export interface InpaintRequest {
-  /** PNG at the tile's pixel size: opaque where the user painted, transparent elsewhere. */
+  /** PNG at the tile's pixel size: opaque white where the user painted, transparent elsewhere. */
   maskDataUrl: string;
   editPrompt: string;
   maskBlurPx: number;
@@ -105,8 +114,8 @@ export default function MaskBrushPanel({ tile, busy, enabled, error, onApply, on
     if (!context) return;
     const from = lastPoint.current ?? to;
     context.globalCompositeOperation = mode === "erase" ? "destination-out" : "source-over";
-    context.strokeStyle = STROKE_COLOUR;
-    context.fillStyle = STROKE_COLOUR;
+    context.strokeStyle = MASK_STROKE_STYLE;
+    context.fillStyle = MASK_STROKE_STYLE;
     context.lineWidth = brushPx;
     context.lineCap = "round";
     context.lineJoin = "round";
@@ -232,7 +241,7 @@ export default function MaskBrushPanel({ tile, busy, enabled, error, onApply, on
                 onPointerMove={onPointerMove}
                 onPointerUp={endStroke}
                 onPointerCancel={endStroke}
-                style={{ touchAction: "none", opacity: 0.55 }}
+                style={MASK_CANVAS_STYLE}
                 className={`absolute inset-0 w-full h-full ${busy ? "cursor-wait" : "cursor-crosshair"}`}
               />
             )}

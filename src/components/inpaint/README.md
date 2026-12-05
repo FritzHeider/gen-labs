@@ -9,7 +9,10 @@ is the tile's own pixel size, so a stroke covers exactly the tile pixels the ser
 - Paint / Erase with mouse, touch or pen; brush size 4–200 px (tile pixels); Clear.
 - Edge softness (`maskBlurPx`, 0–64) softens only the mask the image model sees.
 - "Apply Inpaint" is enabled once something is painted and the prompt is not empty.
-- The mask is exported with `canvas.toDataURL("image/png")`: opaque where painted, transparent elsewhere.
+- The mask is exported with `canvas.toDataURL("image/png")`: opaque white where painted, transparent elsewhere.
+  The stroke colour (`mask-stroke.ts`) is white on purpose: a mask painted over the whole tile has no
+  transparent pixel, and the API then reads it by luminance (white = edit). The translucent look and the
+  rose outline come from the canvas CSS only.
 
 `GridCanvas` sends `{ maskDataUrl, editPrompt, maskBlurPx, expectedFrameId }` to
 `POST /api/grids/{gridId}/frames/{frameIndex}/inpaint` and applies the answer like a reorder

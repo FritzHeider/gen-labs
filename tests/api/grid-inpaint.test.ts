@@ -9,6 +9,7 @@ import { POST as restoreRoute } from "@/app/api/grids/[gridId]/history/[actionId
 import { GET as historyRoute } from "@/app/api/grids/[gridId]/history/route";
 import { prisma, createProject, getGridById } from "@/lib/db";
 import { GridStreamEvent, gridStreamManager, isTerminalGridEvent } from "@/lib/grids";
+import { MASK_STROKE_RGB } from "@/components/inpaint/mask-stroke";
 import { useProviderStub } from "../support/provider-env";
 
 const MEDIA_ROOT = path.join(process.cwd(), "public", "media");
@@ -84,15 +85,15 @@ const inpaint = (gridId: string, frameIndex: string | number, body?: unknown, ra
 
 const dataUrl = (bytes: Buffer, mime = "image/png") => `data:${mime};base64,${bytes.toString("base64")}`;
 
-/** A brush mask as the canvas exports it: transparent, with one opaque rectangle. */
+/** A brush mask as the canvas exports it: transparent, with one opaque rectangle in the panel's stroke colour. */
 async function alphaMask(rect: Rect, width = TILE_W, height = TILE_H): Promise<string> {
   const data = Buffer.alloc(width * height * 4);
   for (let y = rect.top; y < rect.top + rect.height; y++) {
     for (let x = rect.left; x < rect.left + rect.width; x++) {
       const at = (y * width + x) * 4;
-      data[at] = 244;
-      data[at + 1] = 63;
-      data[at + 2] = 94;
+      data[at] = MASK_STROKE_RGB[0];
+      data[at + 1] = MASK_STROKE_RGB[1];
+      data[at + 2] = MASK_STROKE_RGB[2];
       data[at + 3] = 255;
     }
   }
@@ -408,6 +409,23 @@ describe("Brush-masked regional inpaint API (task 4.2)", { timeout: 60000 }, () 
     expect(outsideEdge).toBeGreaterThan(0);
     expect(outsideEdge).toBeLessThan(255);
     expect(softMask.data[700 * TILE_W + 1200]).toBe(0);
+  });
+
+  it("accepts a mask painted over the whole tile, as the brush panel exports it", async () => {
+    const grid = await makeGrid();
+    const old = (await frameRows(grid.id))[5];
+    const oldPixels = await tilePixels(old.imageUrl);
+    // Every pixel opaque in the panel's stroke colour: no transparency is left, so the server
+    // reads the mask by luminance
+    const maskDataUrl = await alphaMask({ left: 0, top: 0, width: TILE_W, height: TILE_H });
+    const res = await inpaint(grid.id, 6, { maskDataUrl, editPrompt: "a calm sea", maskBlurPx: 0 });
+    const json = await res.json();
+    expect(res.status, JSON.stringify(json)).toBe(200);
+    expect(json.data.mask.editedPixels).toBe(TILE_W * TILE_H);
+    expect(json.data.mask.coverage).toBe(1);
+    const changes = countChanges(oldPixels.data, (await tilePixels(json.data.frame.imageUrl)).data, TILE_W, () => true);
+    expect(changes.changedInside).toBeGreaterThan(TILE_W * TILE_H * 0.99);
+    expect(new Set((await greyPixels(stub().inpaintCalls[0].mask!)).data)).toEqual(new Set([255]));
   });
 
   it("inpaints the slot that shows the grid's reference image", async () => {
