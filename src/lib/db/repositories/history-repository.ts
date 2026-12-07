@@ -42,7 +42,7 @@ export async function listGridHistorySummaries(gridId: string, limit = 50) {
 export async function getLatestSnapshot(gridId: string) {
   return prisma.gridActionHistory.findFirst({
     where: { gridId },
-    orderBy: { createdAt: "desc" },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
 }
 

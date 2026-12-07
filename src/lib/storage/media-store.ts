@@ -111,7 +111,9 @@ export class LocalMediaStore implements MediaStore {
 
     const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
     // A concurrent delete() of the last sibling file removes the (then empty) parent directory.
-    // If that lands during mkdir or before writeFile, either fails with ENOENT, so create it again.
+    // If that lands during mkdir or before writeFile, either fails: ENOENT on most filesystems,
+    // EINVAL on APFS when the directory is unlinked while the open is in flight. Both mean the
+    // parent went away under us, so create it again.
     const maxAttempts = 5;
     for (let attempt = 1; ; attempt++) {
       try {
@@ -119,7 +121,8 @@ export class LocalMediaStore implements MediaStore {
         await fs.promises.writeFile(fullPath, buffer);
         break;
       } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || attempt >= maxAttempts) throw err;
+        const code = (err as NodeJS.ErrnoException).code;
+        if ((code !== 'ENOENT' && code !== 'EINVAL') || attempt >= maxAttempts) throw err;
       }
     }
 
