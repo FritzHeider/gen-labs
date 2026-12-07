@@ -5,7 +5,7 @@ You are operating inside a `ralph-orchestrator` autonomous engineering loop. Eve
 ## Mandatory Startup Sequence (Every Iteration)
 1. Read `AGENTS.md` to confirm operational commands and non-negotiable standards.
 2. Read `IMPLEMENTATION_PLAN.md` to identify the next unchecked `[ ]` task in chronological phase order.
-3. Read the corresponding specification file(s) inside `.ralph/specs/` (`01` through `08`) relevant to that task.
+3. Read the corresponding specification file(s) inside `.ralph/specs/` (`01` through `05`) relevant to that task.
 4. Inspect existing source files in `src/` to maintain strict type alignment.
 
 ## Execution Protocol

@@ -1,11 +1,11 @@
 # ralph.yml — GridForge Studio V2 Autonomous Build Configuration
 cli:
   backend: "custom"
-  command: "/Users/space/agy-bin/agy"
+  command: "claude"
   args:
     - "--dangerously-skip-permissions"
     - "--model"
-    - "gemini-3.8-flash-high"
+    - "claude-sonnet-5"
     - "--print"
 
 event_loop:
