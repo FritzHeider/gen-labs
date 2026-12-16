@@ -234,5 +234,53 @@ describe("thumbnail-preview helpers (task 9.5)", () => {
       expect(detectSafeZoneCollisions(clearVerticalBox, "shorts_tiktok")).toEqual([]);
       expect(detectSafeZoneCollisions(clearVerticalBox, "instagram_reels")).toEqual([]);
     });
+
+    it("clips the headline box at the left/top edge instead of shifting it right/down", () => {
+      const cornerInput = {
+        text: "WATCH THIS FIRST",
+        x: 0.06,
+        y: 0.12,
+        fontSizePx: 52,
+        uppercase: true,
+        isVertical: false,
+      };
+      const cornerBox = estimateHeadlineBoxNormalized(cornerInput);
+      const centredBox = estimateHeadlineBoxNormalized({ ...cornerInput, x: 0.5, y: 0.5 });
+
+      // Unclipped, the headline is 0.86 wide and centred on the drag point.
+      expect(centredBox.width).toBeCloseTo(0.86, 5);
+      expect(centredBox.x + centredBox.width / 2).toBeCloseTo(0.5, 5);
+      expect(centredBox.y + centredBox.height / 2).toBeCloseTo(0.5, 5);
+
+      // In the top-left corner the overflow is clipped: the visible right/bottom edges stay at
+      // centre + half-size, they do not move by the amount that fell outside the stage.
+      expect(cornerBox.x).toBe(0);
+      expect(cornerBox.y).toBeCloseTo(0.12 - centredBox.height / 2, 5);
+      expect(cornerBox.x + cornerBox.width).toBeCloseTo(0.06 + centredBox.width / 2, 5);
+      expect(cornerBox.y + cornerBox.height).toBeCloseTo(0.12 + centredBox.height / 2, 5);
+      expect(cornerBox.x + cornerBox.width).toBeLessThan(0.78);
+      expect(detectSafeZoneCollisions(cornerBox, "youtube_desktop")).toEqual([]);
+
+      const topBox = estimateHeadlineBoxNormalized({ ...cornerInput, x: 0.5, y: 0.08, fontSizePx: 96 });
+      expect(topBox.y).toBe(0);
+      expect(topBox.height).toBeCloseTo(0.08 + (96 * 1.18 + 14) / 360 / 2, 5);
+    });
+
+    it("clips the headline box symmetrically at the right/bottom edge", () => {
+      const box = estimateHeadlineBoxNormalized({
+        text: "WATCH THIS FIRST",
+        x: 0.94,
+        y: 0.92,
+        fontSizePx: 52,
+        uppercase: true,
+        isVertical: false,
+      });
+      expect(box.x).toBeCloseTo(0.94 - 0.43, 5);
+      expect(box.x + box.width).toBeCloseTo(1, 5);
+      expect(box.y + box.height).toBeCloseTo(1, 5);
+      expect(detectSafeZoneCollisions(box, "youtube_desktop").map((z) => z.id)).toEqual([
+        "yt_desktop_timestamp",
+      ]);
+    });
   });
 });
