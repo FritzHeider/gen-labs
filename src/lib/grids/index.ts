@@ -17,3 +17,5 @@ export * from "./derived-plan";
 export * from "./frame-derived";
 export * from "./grid-download";
 export * from "./export-pdf";
+export * from "./animatic-plan";
+export * from "./export-animatic";

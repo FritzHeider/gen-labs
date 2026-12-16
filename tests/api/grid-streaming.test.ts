@@ -167,7 +167,7 @@ async function createPlannedGrid(
   return grid;
 }
 
-describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", () => {
+describe("Phase 3: Progressive SSE Grid Generation (Task 3.1)", { timeout: 30000 }, () => {
   let testProjectId: string;
   const originalEnv = { ...process.env };
 

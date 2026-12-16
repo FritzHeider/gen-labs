@@ -8,6 +8,7 @@ import {
   Brush,
   Camera,
   CheckCircle2,
+  Clapperboard,
   Download,
   FileText,
   Film,
@@ -28,6 +29,7 @@ import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 import UpscalePanel from "./UpscalePanel";
 import TransitionPanel from "@/components/video/TransitionPanel";
 import ExportPdfModal from "./ExportPdfModal";
+import ExportAnimaticModal from "./ExportAnimaticModal";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 
@@ -110,6 +112,7 @@ export interface GridCanvasProps {
   tileAspectCss: string;
   /** True once the grid is completed and nothing is generating: tiles can then be moved. */
   editable: boolean;
+  aspectRatio?: string;
   projectTitle?: string;
   studioBrand?: string;
   /** Called with the server's new layout after a reorder, undo, redo or restore. */
@@ -175,6 +178,7 @@ export default function GridCanvas({
   slots,
   tileAspectCss,
   editable,
+  aspectRatio,
   projectTitle,
   studioBrand,
   onLayoutChange,
@@ -205,6 +209,7 @@ export default function GridCanvas({
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
   const [transitionFrameId, setTransitionFrameId] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [animaticModalOpen, setAnimaticModalOpen] = useState(false);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
@@ -627,6 +632,21 @@ export default function GridCanvas({
             <FileText className="w-3.5 h-3.5 text-cyan-400" />
             PDF / Sheet
           </button>
+          <button
+            type="button"
+            onClick={() => setAnimaticModalOpen(true)}
+            disabled={!editable || !gridId}
+            title={
+              editable && gridId
+                ? "Render 24fps Ken Burns MP4 animatic or export CMX 3600 .edl / .fcpxml timeline"
+                : "Available once the grid is completed"
+            }
+            data-testid="grid-export-animatic-open"
+            className={`${zipClass} hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer`}
+          >
+            <Clapperboard className="w-3.5 h-3.5 text-amber-400" />
+            Animatic / NLE
+          </button>
           {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
         </div>
       </div>
@@ -1043,6 +1063,14 @@ export default function GridCanvas({
         defaultProjectTitle={projectTitle}
         defaultStudioBrand={studioBrand}
         onClose={() => setExportModalOpen(false)}
+      />
+      <ExportAnimaticModal
+        open={animaticModalOpen}
+        gridId={gridId}
+        aspectRatio={aspectRatio ?? tileAspectCss.replace(/\s*\/\s*/, ":")}
+        slots={slots}
+        defaultProjectTitle={projectTitle}
+        onClose={() => setAnimaticModalOpen(false)}
       />
     </div>
   );

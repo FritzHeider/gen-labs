@@ -1032,6 +1032,7 @@ export default function StudioHomePage() {
             slots={slots}
             tileAspectCss={tileAspectCss}
             editable={gridEditable}
+            aspectRatio={gridAspectRatio}
             projectTitle={projectMeta.title}
             studioBrand={projectMeta.studioBrand}
             onLayoutChange={handleLayoutChange}

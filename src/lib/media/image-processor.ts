@@ -178,8 +178,8 @@ export async function generateContactSheet(
   // 1. Generate Studio Slate Header SVG if requested
   if (hasHeader && options?.header) {
     const h = options.header;
-    const brand = escapeXml(h.studioBrand || 'GRIDFORGE STUDIO V2');
-    const title = escapeXml(h.projectTitle || 'UNTITLED SEQUENCE');
+    const brand = escapeXml((h.studioBrand || 'GRIDFORGE STUDIO V2').toUpperCase());
+    const title = escapeXml((h.projectTitle || 'UNTITLED SEQUENCE').toUpperCase());
     const director = escapeXml(h.director || 'AI DIRECTOR');
     const ar = escapeXml(h.aspectRatio || '16:9');
     const date = escapeXml(h.date || new Date().toISOString().slice(0, 10));
@@ -192,9 +192,9 @@ export async function generateContactSheet(
         <rect width="${gridWidth}" height="${headerHeight}" rx="8" fill="#141824" stroke="#252d43" stroke-width="1.5"/>
         <line x1="0" y1="${headerHeight - 2}" x2="${gridWidth}" y2="${headerHeight - 2}" stroke="#00f0ff" stroke-width="2"/>
         <!-- Studio Brand -->
-        <text x="${textX}" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="800" letter-spacing="2" fill="#00f0ff">${brand.toUpperCase()}</text>
+        <text x="${textX}" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="800" letter-spacing="2" fill="#00f0ff">${brand}</text>
         <!-- Project Title -->
-        <text x="${textX}" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#ffffff">${title.toUpperCase()}</text>
+        <text x="${textX}" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#ffffff">${title}</text>
         <text x="${textX}" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8896b3">DIR: ${director} • GRID: ${gridId}</text>
         <!-- Right side details -->
         <text x="${gridWidth - 20}" y="34" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#ffb800">ASPECT RATIO ${ar}</text>

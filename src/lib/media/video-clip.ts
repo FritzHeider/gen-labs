@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import ffmpeg from "fluent-ffmpeg";
+import sharp from "sharp";
+import type { ResolvedKenBurnsMotion } from "@/lib/grids/animatic-plan";
 
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
@@ -75,7 +77,10 @@ function lastLine(log: string): string {
   return (lines[lines.length - 1] ?? "no output").slice(0, 200);
 }
 
-async function probeFile(inputPath: string): Promise<VideoProbe> {
+async function probeFile(
+  inputPath: string,
+  minDurationSeconds = MIN_SOURCE_CLIP_SECONDS
+): Promise<VideoProbe> {
   // There is no ffprobe in the installer package: decode the first video stream to a null output
   // and read ffmpeg's own report.
   const { ok, log } = await runFfmpeg(["-i", inputPath, "-map", "0:v:0", "-f", "null", "-"]);
@@ -101,8 +106,8 @@ async function probeFile(inputPath: string): Promise<VideoProbe> {
     throw new VideoClipError("the size, length or frame count of the video could not be read");
   }
   const durationSeconds = Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3]);
-  if (!(durationSeconds >= MIN_SOURCE_CLIP_SECONDS)) {
-    throw new VideoClipError(`the video is shorter than ${MIN_SOURCE_CLIP_SECONDS} s (${durationSeconds.toFixed(2)} s)`);
+  if (!(durationSeconds >= minDurationSeconds)) {
+    throw new VideoClipError(`the video is shorter than ${minDurationSeconds} s (${durationSeconds.toFixed(2)} s)`);
   }
   return {
     width: Number(size[1]),
@@ -245,6 +250,71 @@ export interface StitchedSequence {
   hasAudio: boolean;
 }
 
+async function validateAudioFile(dir: string, audioBytes: Buffer, label: string): Promise<string> {
+  if (audioBytes.byteLength === 0) {
+    throw new VideoClipError(`the ${label} is empty`);
+  }
+  const candidatePath = path.join(dir, "audio.bin");
+  await writeFile(candidatePath, audioBytes);
+  const audioProbe = await runFfmpeg(["-i", candidatePath, "-map", "0:a:0", "-f", "null", "-"]);
+  const inputPart = audioProbe.log.split(/^Output #0/m)[0];
+  const hasAudioStream = /^\s*Stream #0:\d+.*: Audio: /m.test(inputPart);
+  if (!hasAudioStream || !audioProbe.ok) {
+    throw new VideoClipError(
+      `the ${label} stream could not be decoded (${lastLine(audioProbe.log)})`
+    );
+  }
+  return candidatePath;
+}
+
+/** Validates that a Buffer holds a decodable audio stream. Throws `VideoClipError` otherwise. */
+export async function probeAudio(bytes: Buffer, label = "audio file"): Promise<void> {
+  if (!Buffer.isBuffer(bytes) || bytes.byteLength === 0) {
+    throw new VideoClipError(`the ${label} is empty`);
+  }
+  await withTempDir(async (dir) => {
+    await validateAudioFile(dir, bytes, label);
+  });
+}
+
+function executeFluentFfmpeg(
+  configure: (command: ffmpeg.FfmpegCommand) => void,
+  errorVerb: string
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const command = ffmpeg();
+    configure(command);
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        command.kill("SIGKILL");
+      } catch {
+        // Ignore kill errors after timeout
+      }
+      reject(new VideoClipError(`ffmpeg did not finish within ${FFMPEG_TIMEOUT_MS / 1000} s`));
+    }, FFMPEG_TIMEOUT_MS);
+
+    command
+      .on("end", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      })
+      .on("error", (err, _stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const detail = stderr ? lastLine(stderr) : err.message;
+        reject(new VideoClipError(`${errorVerb} (${detail})`));
+      })
+      .run();
+  });
+}
+
 /**
  * Concatenates multiple video clips into one unified H.264 `yuv420p` 24 fps MP4 via `fluent-ffmpeg`,
  * normalizing mixed input dimensions to the first clip's even `(width, height)`, and optionally
@@ -278,20 +348,9 @@ export async function stitchSequenceClips(
       probes.push(probe);
     }
 
-    let audioPath: string | null = null;
-    if (options?.foleyAudioBytes) {
-      const candidatePath = path.join(dir, "foley.bin");
-      await writeFile(candidatePath, options.foleyAudioBytes);
-      const audioProbe = await runFfmpeg(["-i", candidatePath, "-map", "0:a:0", "-f", "null", "-"]);
-      const inputPart = audioProbe.log.split(/^Output #0/m)[0];
-      const hasAudioStream = /^\s*Stream #0:\d+.*: Audio: /m.test(inputPart);
-      if (!hasAudioStream || !audioProbe.ok) {
-        throw new VideoClipError(
-          `the Foley audio stream could not be decoded (${lastLine(audioProbe.log)})`
-        );
-      }
-      audioPath = candidatePath;
-    }
+    const audioPath = options?.foleyAudioBytes
+      ? await validateAudioFile(dir, options.foleyAudioBytes, "Foley audio")
+      : null;
 
     const targetWidth = Math.max(2, Math.floor(probes[0].width / 2) * 2);
     const targetHeight = Math.max(2, Math.floor(probes[0].height / 2) * 2);
@@ -322,66 +381,35 @@ export async function stitchSequenceClips(
     }
 
     const outputPath = path.join(dir, "sequence.mp4");
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const command = ffmpeg();
+    const outputOptions = [
+      "-map",
+      "[vout]",
+      ...(audioPath
+        ? ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
+        : ["-an"]),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "18",
+      "-r",
+      String(CLIP_FPS),
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+    ];
+
+    await executeFluentFfmpeg((command) => {
       for (const clipPath of clipPaths) {
         command.input(clipPath);
       }
       if (audioPath) {
         command.input(audioPath);
       }
-
-      const outputOptions = [
-        "-map",
-        "[vout]",
-        ...(audioPath
-          ? ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
-          : ["-an"]),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-r",
-        String(CLIP_FPS),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-      ];
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          command.kill("SIGKILL");
-        } catch {
-          // Ignore kill errors after timeout
-        }
-        reject(new VideoClipError(`ffmpeg did not finish within ${FFMPEG_TIMEOUT_MS / 1000} s`));
-      }, FFMPEG_TIMEOUT_MS);
-
-      command
-        .complexFilter(filterParts)
-        .outputOptions(outputOptions)
-        .output(outputPath)
-        .on("end", () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve();
-        })
-        .on("error", (err, _stdout, stderr) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const detail = stderr ? lastLine(stderr) : err.message;
-          reject(new VideoClipError(`the sequence could not be stitched (${detail})`));
-        })
-        .run();
-    });
+      command.complexFilter(filterParts).outputOptions(outputOptions).output(outputPath);
+    }, "the sequence could not be stitched");
 
     const result = await probeFile(outputPath);
     if (audioPath && !result.hasAudio) {
@@ -394,6 +422,205 @@ export async function stitchSequenceClips(
       height: result.height,
       fps: CLIP_FPS,
       durationSeconds: result.durationSeconds,
+      frames: result.frames,
+      hasAudio: result.hasAudio,
+    };
+  });
+}
+
+export interface AnimaticFrameInput {
+  imageBytes: Buffer;
+  frameCount: number;
+  motion: ResolvedKenBurnsMotion;
+}
+
+export interface RenderKenBurnsAnimaticOptions {
+  width: number;
+  height: number;
+  audioBytes?: Buffer;
+}
+
+export interface RenderedAnimatic {
+  bytes: Buffer;
+  width: number;
+  height: number;
+  fps: number;
+  durationSeconds: number;
+  frames: number;
+  hasAudio: boolean;
+}
+
+function buildZoompanClause(
+  motion: ResolvedKenBurnsMotion,
+  frameCount: number,
+  width: number,
+  height: number
+): string {
+  const denom = Math.max(1, frameCount - 1);
+  let expr: string;
+  switch (motion) {
+    case "push_in":
+      expr = `z='1+0.12*on/${denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+      break;
+    case "pull_back":
+      expr = `z='1.12-0.12*on/${denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+      break;
+    case "pan_right":
+      expr = `z='1.12':x='(iw-iw/zoom)*(on/${denom})':y='ih/2-(ih/zoom/2)'`;
+      break;
+    case "pan_left":
+      expr = `z='1.12':x='(iw-iw/zoom)*(1-on/${denom})':y='ih/2-(ih/zoom/2)'`;
+      break;
+    case "tilt_down":
+      expr = `z='1.12':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(on/${denom})'`;
+      break;
+    case "tilt_up":
+      expr = `z='1.12':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/${denom})'`;
+      break;
+    case "static":
+    default:
+      expr = "z='1':x='0':y='0'";
+      break;
+  }
+  return `zoompan=${expr}:d=${frameCount}:s=${width}x${height}:fps=${CLIP_FPS},setsar=1,format=yuv420p`;
+}
+
+/**
+ * Renders a 24fps H.264 `yuv420p` MP4 animatic from ordered storyboard frame images with
+ * per-frame Ken Burns zoom/pan motion and optional AAC stereo audio muxing.
+ */
+export async function renderKenBurnsAnimatic(
+  frames: readonly AnimaticFrameInput[],
+  options: RenderKenBurnsAnimaticOptions
+): Promise<RenderedAnimatic> {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    throw new VideoClipError("at least one frame is required to render an animatic");
+  }
+  const targetWidth = Math.floor(options.width);
+  const targetHeight = Math.floor(options.height);
+  if (
+    !Number.isFinite(targetWidth) ||
+    !Number.isFinite(targetHeight) ||
+    targetWidth < 64 ||
+    targetHeight < 64 ||
+    targetWidth % 2 !== 0 ||
+    targetHeight % 2 !== 0
+  ) {
+    throw new VideoClipError("animatic width and height must be even integers >= 64");
+  }
+
+  let totalExpectedFrames = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    if (!Buffer.isBuffer(frame.imageBytes) || frame.imageBytes.byteLength === 0) {
+      throw new VideoClipError(`animatic frame ${i + 1} image is empty`);
+    }
+    if (!Number.isInteger(frame.frameCount) || frame.frameCount < 1) {
+      throw new VideoClipError(`animatic frame ${i + 1} has invalid frameCount`);
+    }
+    totalExpectedFrames += frame.frameCount;
+  }
+
+  if (options.audioBytes !== undefined && options.audioBytes.byteLength === 0) {
+    throw new VideoClipError("the animatic audio file is empty");
+  }
+
+  return withTempDir(async (dir) => {
+    const framePaths: string[] = [];
+    for (let i = 0; i < frames.length; i++) {
+      let prepared: Buffer;
+      try {
+        // Pre-scaling to 2x target dimensions eliminates FFmpeg 4.4 zoompan integer-crop jitter
+        // and handles mixed input tile dimensions uniformly.
+        prepared = await sharp(frames[i].imageBytes)
+          .flatten({ background: "#0b0d13" })
+          .resize(targetWidth * 2, targetHeight * 2, { fit: "cover", position: "centre" })
+          .png()
+          .toBuffer();
+      } catch (error: unknown) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new VideoClipError(`animatic frame ${i + 1} could not be decoded (${reason})`);
+      }
+      const framePath = path.join(dir, `frame_${i}.png`);
+      await writeFile(framePath, prepared);
+      framePaths.push(framePath);
+    }
+
+    const audioPath = options.audioBytes
+      ? await validateAudioFile(dir, options.audioBytes, "animatic audio")
+      : null;
+
+    const totalDurationSeconds = totalExpectedFrames / CLIP_FPS;
+    const durationStr = totalDurationSeconds.toFixed(3);
+
+    const filterParts: string[] = [];
+    const videoLabels: string[] = [];
+    for (let i = 0; i < frames.length; i++) {
+      const label = `v${i}`;
+      const zoompan = buildZoompanClause(frames[i].motion, frames[i].frameCount, targetWidth, targetHeight);
+      filterParts.push(`[${i}:v]${zoompan}[${label}]`);
+      videoLabels.push(`[${label}]`);
+    }
+    filterParts.push(`${videoLabels.join("")}concat=n=${frames.length}:v=1:a=0[vout]`);
+
+    if (audioPath) {
+      const audioIdx = frames.length;
+      filterParts.push(
+        `[${audioIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,` +
+          `apad=whole_dur=${durationStr},atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
+      );
+    }
+
+    const outputPath = path.join(dir, "animatic.mp4");
+    const outputOptions = [
+      "-map",
+      "[vout]",
+      ...(audioPath
+        ? ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
+        : ["-an"]),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "18",
+      "-r",
+      String(CLIP_FPS),
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+    ];
+
+    await executeFluentFfmpeg((command) => {
+      for (const framePath of framePaths) {
+        command.input(framePath);
+      }
+      if (audioPath) {
+        command.input(audioPath);
+      }
+      command.complexFilter(filterParts).outputOptions(outputOptions).output(outputPath);
+    }, "the Ken Burns animatic could not be rendered");
+
+    const result = await probeFile(outputPath, 0.1);
+    if (result.frames !== totalExpectedFrames) {
+      throw new VideoClipError(
+        `the rendered animatic has ${result.frames} frames instead of ${totalExpectedFrames}`
+      );
+    }
+    if (audioPath && !result.hasAudio) {
+      throw new VideoClipError("the rendered animatic lost its audio stream");
+    }
+    if (!audioPath && result.hasAudio) {
+      throw new VideoClipError("the rendered animatic unexpectedly contains an audio stream");
+    }
+
+    return {
+      bytes: await readFile(outputPath),
+      width: result.width,
+      height: result.height,
+      fps: CLIP_FPS,
+      durationSeconds: totalDurationSeconds,
       frames: result.frames,
       hasAudio: result.hasAudio,
     };
