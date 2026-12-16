@@ -69,6 +69,13 @@ declare module "lucide-react" {
   export const Cpu: LucideIcon;
   export const Palette: LucideIcon;
   export const Pencil: LucideIcon;
+  export const Info: LucideIcon;
+  export const ChevronLeft: LucideIcon;
+  export const ChevronRight: LucideIcon;
+  export const Compass: LucideIcon;
+  export const Tag: LucideIcon;
+  export const Aperture: LucideIcon;
+  export const Sparkle: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

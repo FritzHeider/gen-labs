@@ -32,6 +32,7 @@ import CustomPresetBuilderModal from "@/components/studio/CustomPresetBuilderMod
 import PresetCommandBar from "@/components/studio/PresetCommandBar";
 import TelemetryDashboardModal from "@/components/telemetry/TelemetryDashboardModal";
 import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
+import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
 import {
   ASPECT_RATIO_OPTIONS,
   BUILT_IN_WORKFLOW_PRESETS,
@@ -42,11 +43,18 @@ import {
 
 interface PlannedFrame {
   frame_index: number;
+  is_anchor_reference?: boolean;
   shot_type?: string;
   lens_and_camera?: string;
   focal_length_mm?: number;
   aperture?: string;
+  camera_azimuth_deg?: number;
+  camera_elevation_deg?: number;
+  safe_zone_notes?: string;
+  animatic_motion_cue?: string;
+  video_handoff_tags?: string[] | string;
   director_note?: string;
+  generation_prompt?: string;
 }
 
 /** A grid as `GET /api/grids/{id}` returns it (only the fields the page reads). */
@@ -468,11 +476,18 @@ export default function StudioHomePage() {
             frameIndex: i + 1,
             gridCoordinate: DEFAULT_COORDINATES[i],
             status: "generating" as const,
+            isAnchorReference: planned?.is_anchor_reference,
             shotType: planned?.shot_type,
             lensAndCamera: planned?.lens_and_camera,
             focalLengthMm: planned?.focal_length_mm,
             aperture: planned?.aperture,
+            cameraAzimuthDeg: planned?.camera_azimuth_deg,
+            cameraElevationDeg: planned?.camera_elevation_deg,
+            safeZoneNotes: planned?.safe_zone_notes,
+            animaticMotionCue: planned?.animatic_motion_cue,
+            videoHandoffTags: parseVideoHandoffTags(planned?.video_handoff_tags),
             directorNote: planned?.director_note,
+            generationPrompt: planned?.generation_prompt,
           };
         })
       );

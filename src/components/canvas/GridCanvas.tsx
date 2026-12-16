@@ -15,6 +15,7 @@ import {
   GitBranch,
   GripVertical,
   History,
+  Info,
   Layers,
   Loader2,
   Maximize2,
@@ -37,12 +38,16 @@ import FrameCommentsPanel from "./FrameCommentsPanel";
 import type { ApprovalStatus, FrameCommentDto } from "@/lib/review/types";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
+import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
+import BeforeAfterSlider from "./BeforeAfterSlider";
+import TileInspectorPanel from "./TileInspectorPanel";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
   id?: string;
   frameIndex: number;
   gridCoordinate: string;
+  isAnchorReference?: boolean;
   shotType?: string;
   lensAndCamera?: string;
   focalLengthMm?: number;
@@ -51,7 +56,14 @@ export interface GridSlotState {
   cameraElevationDeg?: number;
   /** Seed of the stored picture, when one is known. */
   seed?: number | null;
+  safeZoneNotes?: string;
+  animaticMotionCue?: string;
+  videoHandoffTags?: string[];
   directorNote?: string;
+  generationPrompt?: string;
+  width?: number;
+  height?: number;
+  version?: number;
   imageUrl?: string;
   /** The picture this tile showed before its last regeneration or inpaint. */
   previousImageUrl?: string | null;
@@ -67,6 +79,7 @@ export interface GridFrameDto {
   id: string;
   frameIndex: number;
   gridCoordinate: string;
+  isAnchorReference?: boolean;
   approvalStatus?: ApprovalStatus;
   shotType: string;
   lensAndCamera: string;
@@ -75,7 +88,14 @@ export interface GridFrameDto {
   cameraAzimuthDeg?: number;
   cameraElevationDeg?: number;
   seed?: number | null;
+  safeZoneNotes?: string;
+  animaticMotionCue?: string;
+  videoHandoffTags?: string | string[];
   directorNote: string;
+  generationPrompt?: string;
+  width?: number;
+  height?: number;
+  version?: number;
   imageUrl: string;
   previousImageUrl?: string | null;
   comments?: FrameCommentDto[];
@@ -88,6 +108,7 @@ export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
       id: frame.id,
       frameIndex: frame.frameIndex,
       gridCoordinate: frame.gridCoordinate,
+      isAnchorReference: frame.isAnchorReference,
       shotType: frame.shotType,
       lensAndCamera: frame.lensAndCamera,
       focalLengthMm: frame.focalLengthMm,
@@ -95,7 +116,14 @@ export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
       cameraAzimuthDeg: frame.cameraAzimuthDeg,
       cameraElevationDeg: frame.cameraElevationDeg,
       seed: frame.seed,
+      safeZoneNotes: frame.safeZoneNotes,
+      animaticMotionCue: frame.animaticMotionCue,
+      videoHandoffTags: parseVideoHandoffTags(frame.videoHandoffTags),
       directorNote: frame.directorNote,
+      generationPrompt: frame.generationPrompt,
+      width: frame.width,
+      height: frame.height,
+      version: frame.version,
       imageUrl: frame.imageUrl,
       previousImageUrl: frame.previousImageUrl,
       approvalStatus: frame.approvalStatus ?? "pending",
@@ -208,6 +236,8 @@ export default function GridCanvas({
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  /** Frame id of the tile whose inspector panel is open. */
+  const [inspectFrameId, setInspectFrameId] = useState<string | null>(null);
   /** Frame id of the tile whose camera rig panel is open (the id follows the picture when tiles move). */
   const [rigFrameId, setRigFrameId] = useState<string | null>(null);
   const [rigBusy, setRigBusy] = useState(false);
@@ -237,9 +267,10 @@ export default function GridCanvas({
   const [reviewByFrame, setReviewByFrame] = useState<
     Record<string, { approvalStatus: ApprovalStatus; comments: FrameCommentDto[] }>
   >({});
-  /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
-  const [showingBefore, setShowingBefore] = useState<string[]>([]);
+  /** Frame ids of tiles currently showing the interactive A/B wipe slider. */
+  const [comparingFrames, setComparingFrames] = useState<string[]>([]);
   const busyRef = useRef(false);
+  const dragFromRef = useRef<number | null>(null);
 
   const locked = busy || historyPending;
   const canEdit = editable && gridId !== null && !locked;
@@ -320,8 +351,10 @@ export default function GridCanvas({
   useEffect(() => {
     useGridHistoryStore.getState().reset(gridId);
     setHistory([]);
+    dragFromRef.current = null;
     setDragFrom(null);
     setDragOver(null);
+    setInspectFrameId(null);
     setRigFrameId(null);
     setRigError(null);
     setInpaintFrameId(null);
@@ -336,7 +369,7 @@ export default function GridCanvas({
     setUpscalesByFrame({});
     setDerivedByFrame({});
     setReviewByFrame({});
-    setShowingBefore([]);
+    setComparingFrames([]);
   }, [gridId]);
 
   // The history list is only meaningful for a completed grid
@@ -436,7 +469,7 @@ export default function GridCanvas({
             "Could not regenerate the tile"
           );
           useGridHistoryStore.getState().recordAction(actionId);
-          setShowingBefore((ids) => ids.filter((id) => id !== frameId));
+          setComparingFrames((ids) => ids.filter((id) => id !== frameId));
         } catch (err: unknown) {
           setRigError(describeError(err));
         } finally {
@@ -462,7 +495,7 @@ export default function GridCanvas({
             "Could not inpaint the tile"
           );
           useGridHistoryStore.getState().recordAction(actionId);
-          setShowingBefore((ids) => ids.filter((id) => id !== frameId));
+          setComparingFrames((ids) => ids.filter((id) => id !== frameId));
         } catch (err: unknown) {
           setInpaintError(describeError(err));
         } finally {
@@ -473,12 +506,16 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
-  /** Opens one of the six tile panels (or closes it when it is open); the others close. */
+  /** Opens one of the tile panels (or closes it when it is open); the others close. */
   const togglePanel = useCallback(
-    (panel: "rig" | "inpaint" | "branch" | "upscale" | "transition" | "comments", frameId: string | null) => {
+    (
+      panel: "inspect" | "rig" | "inpaint" | "branch" | "upscale" | "transition" | "comments",
+      frameId: string | null
+    ) => {
       setRigError(null);
       setInpaintError(null);
       setBranchError(null);
+      setInspectFrameId((current) => (panel === "inspect" && current !== frameId ? frameId : null));
       setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
       setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
       setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
@@ -566,6 +603,15 @@ export default function GridCanvas({
 
   const onTileKeyDown = (event: React.KeyboardEvent<HTMLDivElement>, slotIndex: number) => {
     if (event.target !== event.currentTarget) return;
+    // I on a focused tile opens the Seed / Lens / Prompt Inspector
+    if (event.key.toLowerCase() === "i" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id) {
+        event.preventDefault();
+        togglePanel("inspect", slot.id);
+      }
+      return;
+    }
     // B on a focused tile opens "Expand from This Frame"
     if (event.key.toLowerCase() === "b" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
@@ -606,6 +652,12 @@ export default function GridCanvas({
     }
   };
 
+  const inspectSlot = inspectFrameId ? slots.find((slot) => slot.id === inspectFrameId) : undefined;
+  const inspectSlotIdx = inspectSlot ? slots.findIndex((slot) => slot.id === inspectSlot.id) : -1;
+  const prevInspectSlot = inspectSlotIdx > 0 ? slots[inspectSlotIdx - 1] : undefined;
+  const nextInspectSlot =
+    inspectSlotIdx >= 0 && inspectSlotIdx < slots.length - 1 ? slots[inspectSlotIdx + 1] : undefined;
+  const inspectSlotReview = inspectSlot?.id ? reviewByFrame[inspectSlot.id] : undefined;
   const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
@@ -775,10 +827,9 @@ export default function GridCanvas({
 
       {editable && (
         <p className="text-[11px] text-slate-500">
-          Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
-          on a tile re-renders that tile alone; the brush button repaints a region you mask; the branch
-          button (or B on a focused tile) expands that frame into a new grid; the upscale button (or U)
-          exports a 1K, 2K or 4K master of it.
+          Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. Hover or focus a
+          tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, inpaint brush, branch (B),
+          upscale (U), animate (V), or pin-comments.
         </p>
       )}
 
@@ -789,13 +840,25 @@ export default function GridCanvas({
       >
         {slots.map((slot) => {
           const isDropTarget = dragFrom !== null && dragOver === slot.frameIndex && dragFrom !== slot.frameIndex;
-          const beforeShown = Boolean(slot.id && slot.previousImageUrl && showingBefore.includes(slot.id));
-          const shownImageUrl = beforeShown ? slot.previousImageUrl : slot.imageUrl;
+          const comparing = Boolean(
+            slot.id && slot.previousImageUrl && slot.imageUrl && comparingFrames.includes(slot.id)
+          );
+          const inspectOpen = Boolean(slot.id) && slot.id === inspectFrameId;
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
           const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
+          const transitionOpen = Boolean(slot.id) && slot.id === transitionFrameId;
           const commentsOpen = Boolean(slot.id) && slot.id === commentsFrameId;
+          const anyTileControlActive =
+            comparing ||
+            inspectOpen ||
+            rigOpen ||
+            inpaintOpen ||
+            branchOpen ||
+            upscaleOpen ||
+            transitionOpen ||
+            commentsOpen;
           const bestUpscale =
             slot.id && slot.imageUrl ? pickBestUpscale(upscalesByFrame[slot.id] ?? [], slot.imageUrl) : null;
           // Only for the picture the tile shows now: a regenerated tile loses the badge at once
@@ -813,21 +876,26 @@ export default function GridCanvas({
               tabIndex={editable ? 0 : undefined}
               aria-label={
                 editable
-                  ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move.`
+                  ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move, I to inspect.`
                   : undefined
               }
-              draggable={canEdit}
+              draggable={canEdit && !comparing}
               onDragStart={(event) => {
-                if (!canEdit) {
+                if (
+                  !canEdit ||
+                  comparing ||
+                  (event.target instanceof HTMLElement && event.target.closest('[data-no-tile-drag="true"]'))
+                ) {
                   event.preventDefault();
                   return;
                 }
                 event.dataTransfer.effectAllowed = "move";
                 event.dataTransfer.setData("text/plain", String(slot.frameIndex));
+                dragFromRef.current = slot.frameIndex;
                 setDragFrom(slot.frameIndex);
               }}
               onDragOver={(event) => {
-                if (dragFrom === null || !canEdit) return;
+                if ((dragFromRef.current === null && dragFrom === null) || !canEdit) return;
                 event.preventDefault();
                 event.dataTransfer.dropEffect = "move";
                 if (dragOver !== slot.frameIndex) setDragOver(slot.frameIndex);
@@ -837,38 +905,57 @@ export default function GridCanvas({
               }}
               onDrop={(event) => {
                 event.preventDefault();
-                const from = dragFrom;
+                const transferred = Number(event.dataTransfer.getData("text/plain"));
+                const from =
+                  dragFromRef.current ??
+                  dragFrom ??
+                  (Number.isInteger(transferred) && transferred >= 1 && transferred <= 9 ? transferred : null);
+                dragFromRef.current = null;
                 setDragFrom(null);
                 setDragOver(null);
                 if (from !== null) swapSlots(from, slot.frameIndex);
               }}
               onDragEnd={() => {
+                dragFromRef.current = null;
                 setDragFrom(null);
                 setDragOver(null);
               }}
               onKeyDown={(event) => onTileKeyDown(event, slot.frameIndex)}
-              className={`relative rounded-md overflow-hidden bg-slate-900 border group transition flex flex-col justify-between p-2 shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
+              className={`relative rounded-md overflow-hidden bg-slate-900 border group transition flex flex-col justify-between p-1.5 shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
                 slot.status === "failed"
                   ? "border-rose-500/60"
                   : isDropTarget
                     ? "border-emerald-400 ring-2 ring-emerald-400/50"
-                    : rigOpen
-                      ? "border-indigo-400 ring-1 ring-indigo-400/60"
-                      : inpaintOpen
-                        ? "border-rose-400 ring-1 ring-rose-400/60"
-                        : branchOpen
-                          ? "border-emerald-400 ring-1 ring-emerald-400/60"
-                          : upscaleOpen
-                            ? "border-sky-400 ring-1 ring-sky-400/60"
-                            : "border-slate-800 hover:border-indigo-500/50"
-              } ${canEdit ? "cursor-grab active:cursor-grabbing" : ""} ${
+                    : inspectOpen
+                      ? "border-cyan-400 ring-1 ring-cyan-400/60"
+                      : rigOpen
+                        ? "border-indigo-400 ring-1 ring-indigo-400/60"
+                        : inpaintOpen
+                          ? "border-rose-400 ring-1 ring-rose-400/60"
+                          : branchOpen
+                            ? "border-emerald-400 ring-1 ring-emerald-400/60"
+                            : upscaleOpen
+                              ? "border-sky-400 ring-1 ring-sky-400/60"
+                              : "border-slate-800 hover:border-indigo-500/50"
+              } ${canEdit && !comparing ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
               }`}
             >
-              {shownImageUrl ? (
+              {comparing && slot.previousImageUrl && slot.imageUrl ? (
+                <BeforeAfterSlider
+                  compact
+                  testIdPrefix={`grid-ab-${slot.frameIndex}`}
+                  beforeUrl={slot.previousImageUrl}
+                  afterUrl={slot.imageUrl}
+                  beforeAlt={`Tile ${slot.frameIndex} before its last change`}
+                  afterAlt={`Tile ${slot.frameIndex}`}
+                  beforeImageTestId={`grid-tile-before-image-${slot.frameIndex}`}
+                  afterImageTestId={`grid-tile-image-${slot.frameIndex}`}
+                />
+              ) : slot.imageUrl ? (
                 <img
-                  src={shownImageUrl}
-                  alt={beforeShown ? `Tile ${slot.frameIndex} before its last change` : `Tile ${slot.frameIndex}`}
+                  src={slot.imageUrl}
+                  alt={`Tile ${slot.frameIndex}`}
                   data-testid={`grid-tile-image-${slot.frameIndex}`}
                   draggable={false}
                   className="absolute inset-0 w-full h-full object-cover"
@@ -900,144 +987,228 @@ export default function GridCanvas({
                 </div>
               )}
 
-              <div className="relative z-10 flex items-start justify-between gap-1 text-[10px] text-white">
-                <span className="shrink-0 px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono flex items-center gap-1">
-                  {editable && <GripVertical className="w-3 h-3 text-slate-400" />}
-                  #{slot.frameIndex} {slot.gridCoordinate}
-                </span>
-                {/* Wraps onto a second line when a tile shows all of its controls */}
-                <span className="flex flex-wrap items-center justify-end gap-1 min-w-0">
-                  {editable && slot.id && slot.previousImageUrl && (
-                    <button
-                      type="button"
-                      aria-pressed={beforeShown}
-                      title={beforeShown ? "Showing the picture before the last change" : "Show the picture before the last change"}
-                      data-testid={`grid-before-after-${slot.frameIndex}`}
-                      onClick={() => {
-                        const frameId = slot.id;
-                        if (!frameId) return;
-                        setShowingBefore((ids) =>
-                          ids.includes(frameId) ? ids.filter((id) => id !== frameId) : [...ids, frameId]
-                        );
-                      }}
-                      className={`rounded border px-1 py-0.5 flex items-center gap-1 cursor-pointer ${
-                        beforeShown
-                          ? "bg-amber-500/90 border-amber-300 text-black"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-indigo-400"
-                      }`}
-                    >
-                      <ArrowLeftRight className="w-3 h-3" />
-                      {beforeShown ? "Before" : "After"}
-                    </button>
-                  )}
-                  {editable && slot.id && (
-                    <button
-                      type="button"
-                      aria-label={`Camera rig for slot ${slot.frameIndex}`}
-                      aria-expanded={rigOpen}
-                      title="Camera rig: re-render this tile"
-                      data-testid={`grid-rig-${slot.frameIndex}`}
-                      onClick={() => togglePanel("rig", slot.id ?? null)}
-                      className={`rounded border p-0.5 cursor-pointer ${
-                        rigOpen
-                          ? "bg-indigo-600 border-indigo-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-indigo-400"
-                      }`}
-                    >
-                      <Camera className="w-3 h-3" />
-                    </button>
-                  )}
-                  {editable && slot.id && slot.imageUrl && (
-                    <button
-                      type="button"
-                      aria-label={`Inpaint brush for slot ${slot.frameIndex}`}
-                      aria-expanded={inpaintOpen}
-                      title="Inpaint brush: repaint a masked region of this tile"
-                      data-testid={`grid-inpaint-${slot.frameIndex}`}
-                      onClick={() => togglePanel("inpaint", slot.id ?? null)}
-                      className={`rounded border p-0.5 cursor-pointer ${
-                        inpaintOpen
-                          ? "bg-rose-600 border-rose-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-rose-400"
-                      }`}
-                    >
-                      <Brush className="w-3 h-3" />
-                    </button>
-                  )}
-                  {editable && onBranch && slot.id && slot.imageUrl && (
-                    <button
-                      type="button"
-                      aria-label={`Expand from This Frame: slot ${slot.frameIndex}`}
-                      aria-expanded={branchOpen}
-                      title="Expand from This Frame (B)"
-                      data-testid={`grid-branch-${slot.frameIndex}`}
-                      onClick={() => togglePanel("branch", slot.id ?? null)}
-                      className={`rounded border p-0.5 cursor-pointer ${
-                        branchOpen
-                          ? "bg-emerald-600 border-emerald-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
-                      }`}
-                    >
-                      <GitBranch className="w-3 h-3" />
-                    </button>
-                  )}
-                  {editable && slot.id && slot.imageUrl && (
-                    <button
-                      type="button"
-                      aria-label={`Upscale / Export: slot ${slot.frameIndex}`}
-                      aria-expanded={upscaleOpen}
-                      title="Upscale / Export (U)"
-                      data-testid={`grid-upscale-${slot.frameIndex}`}
-                      onClick={() => togglePanel("upscale", slot.id ?? null)}
-                      className={`rounded border p-0.5 cursor-pointer ${
-                        upscaleOpen
-                          ? "bg-sky-600 border-sky-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-sky-400"
-                      }`}
-                    >
-                      <Maximize2 className="w-3 h-3" />
-                    </button>
-                  )}
-                  {editable && slot.id && slot.imageUrl && (
-                    <button
-                      type="button"
-                      aria-label={`Animate to Frame: slot ${slot.frameIndex}`}
-                      aria-expanded={transitionFrameId === slot.id}
-                      title="Animate to Frame (V)"
-                      data-testid={`grid-transition-${slot.frameIndex}`}
-                      onClick={() => togglePanel("transition", slot.id ?? null)}
-                      className={`rounded border p-0.5 cursor-pointer ${
-                        transitionFrameId === slot.id
-                          ? "bg-amber-600 border-amber-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
-                      }`}
-                    >
-                      <Film className="w-3 h-3" />
-                    </button>
-                  )}
-                  {editable && slot.id && slot.imageUrl && (
-                    <button
-                      type="button"
-                      aria-label={`Review & pin-comments: slot ${slot.frameIndex}`}
-                      aria-expanded={commentsOpen}
-                      title="Client pin-comments & approval"
-                      data-testid={`grid-comments-${slot.frameIndex}`}
-                      onClick={() => togglePanel("comments", slot.id ?? null)}
-                      className={`rounded border px-1 py-0.5 flex items-center gap-1 cursor-pointer ${
-                        commentsOpen
-                          ? "bg-emerald-600 border-emerald-300 text-white"
-                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
-                      }`}
-                    >
-                      <MessageSquare className="w-3 h-3" />
-                      {frameComments.length > 0 && (
-                        <span className="font-mono text-[9px] font-semibold">
-                          {openCommentCount > 0 ? openCommentCount : frameComments.length}
-                        </span>
-                      )}
-                    </button>
-                  )}
-                  {editable && (
+              <div className="relative z-20 space-y-0.5 pointer-events-none">
+                {/* Uncluttered top bar: slot coordinate + status badges only */}
+                <div className="flex items-start justify-between gap-1 text-[10px] leading-none text-white">
+                  <span className="shrink-0 px-1.5 py-0.5 rounded bg-black/60 backdrop-blur font-mono flex items-center gap-1">
+                    {editable && <GripVertical className="w-2.5 h-2.5 text-slate-400" />}
+                    #{slot.frameIndex} {slot.gridCoordinate}
+                  </span>
+                  <span className="flex flex-wrap items-center justify-end gap-1 min-w-0">
+                    {bestUpscale && (
+                      <span
+                        title={`A ${bestUpscale.resolutionTier} export of this tile exists`}
+                        data-testid={`grid-upscale-badge-${slot.frameIndex}`}
+                        className="px-1 py-0.5 rounded bg-sky-600/90 border border-sky-300 font-mono font-semibold"
+                      >
+                        {bestUpscale.resolutionTier}
+                      </span>
+                    )}
+                    {derivedBadge && (
+                      <span
+                        title={
+                          derivedBadge === "D+C"
+                            ? "A depth map and a cutout of this tile exist"
+                            : derivedBadge === "D"
+                              ? "A depth map of this tile exists"
+                              : "A cutout of this tile exists"
+                        }
+                        data-testid={`grid-derived-badge-${slot.frameIndex}`}
+                        className="px-1 py-0.5 rounded bg-violet-600/90 border border-violet-300 font-mono font-semibold"
+                      >
+                        {derivedBadge}
+                      </span>
+                    )}
+                    {approvalStatus !== "pending" && (
+                      <span
+                        title={
+                          approvalStatus === "approved" ? "Tile approved in review" : "Tile marked revision needed"
+                        }
+                        data-testid={`grid-approval-badge-${slot.frameIndex}`}
+                        className={`px-1 py-0.5 rounded border font-semibold ${
+                          approvalStatus === "approved"
+                            ? "bg-emerald-600/90 border-emerald-300 text-white"
+                            : "bg-amber-600/90 border-amber-300 text-white"
+                        }`}
+                      >
+                        {approvalStatus === "approved" ? "Approved" : "Revision"}
+                      </span>
+                    )}
+                    {slot.latencyMs !== undefined && (
+                      <span
+                        title={`Rendered in ${Math.round(slot.latencyMs)}ms`}
+                        data-testid={`grid-tile-latency-${slot.frameIndex}`}
+                        className="px-1 py-0.5 rounded bg-black/70 border border-slate-700 font-mono text-[9px] text-emerald-300"
+                      >
+                        {slot.latencyMs >= 1000
+                          ? `${(slot.latencyMs / 1000).toFixed(1)}s`
+                          : `${Math.round(slot.latencyMs)}ms`}
+                      </span>
+                    )}
+                    {slot.status === "completed" && (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
+                    )}
+                  </span>
+                </div>
+
+                {/* Compact single-row hover / focus-within action toolbar; stays above tile center */}
+                {editable && (
+                  <div
+                    data-testid={`grid-tile-toolbar-${slot.frameIndex}`}
+                    data-no-tile-drag="true"
+                    className={`w-fit max-w-full ml-auto flex flex-nowrap items-center justify-end gap-0.5 overflow-x-auto rounded-md bg-black/80 backdrop-blur-sm border border-slate-800/90 px-1 py-0.5 text-[9px] text-white transition-opacity duration-150 pointer-events-none ${
+                      anyTileControlActive
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100"
+                    }`}
+                  >
+                    {slot.id && (
+                      <button
+                        type="button"
+                        aria-label={`Inspect slot ${slot.frameIndex}`}
+                        aria-expanded={inspectOpen}
+                        title="Seed, lens & prompt inspector (I)"
+                        data-testid={`grid-inspect-${slot.frameIndex}`}
+                        onClick={() => togglePanel("inspect", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          inspectOpen
+                            ? "bg-cyan-600 border-cyan-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-cyan-400"
+                        }`}
+                      >
+                        <Info className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.previousImageUrl && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-pressed={comparing}
+                        title={comparing ? "Close A/B wipe comparison" : "Compare Before / After wipe slider"}
+                        data-testid={`grid-before-after-${slot.frameIndex}`}
+                        onClick={() => {
+                          const frameId = slot.id;
+                          if (!frameId) return;
+                          setComparingFrames((ids) =>
+                            ids.includes(frameId) ? ids.filter((id) => id !== frameId) : [...ids, frameId]
+                          );
+                        }}
+                        className={`pointer-events-auto shrink-0 rounded border px-1 py-[2px] leading-none flex items-center gap-0.5 cursor-pointer ${
+                          comparing
+                            ? "bg-amber-500/90 border-amber-300 text-black font-semibold"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
+                        }`}
+                      >
+                        <ArrowLeftRight className="w-2.5 h-2.5" />
+                        A/B
+                      </button>
+                    )}
+                    {slot.id && (
+                      <button
+                        type="button"
+                        aria-label={`Camera rig for slot ${slot.frameIndex}`}
+                        aria-expanded={rigOpen}
+                        title="Camera rig: re-render this tile"
+                        data-testid={`grid-rig-${slot.frameIndex}`}
+                        onClick={() => togglePanel("rig", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          rigOpen
+                            ? "bg-indigo-600 border-indigo-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-indigo-400"
+                        }`}
+                      >
+                        <Camera className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-label={`Inpaint brush for slot ${slot.frameIndex}`}
+                        aria-expanded={inpaintOpen}
+                        title="Inpaint brush: repaint a masked region of this tile"
+                        data-testid={`grid-inpaint-${slot.frameIndex}`}
+                        onClick={() => togglePanel("inpaint", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          inpaintOpen
+                            ? "bg-rose-600 border-rose-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-rose-400"
+                        }`}
+                      >
+                        <Brush className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {onBranch && slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-label={`Expand from This Frame: slot ${slot.frameIndex}`}
+                        aria-expanded={branchOpen}
+                        title="Expand from This Frame (B)"
+                        data-testid={`grid-branch-${slot.frameIndex}`}
+                        onClick={() => togglePanel("branch", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          branchOpen
+                            ? "bg-emerald-600 border-emerald-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
+                        }`}
+                      >
+                        <GitBranch className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-label={`Upscale / Export: slot ${slot.frameIndex}`}
+                        aria-expanded={upscaleOpen}
+                        title="Upscale / Export (U)"
+                        data-testid={`grid-upscale-${slot.frameIndex}`}
+                        onClick={() => togglePanel("upscale", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          upscaleOpen
+                            ? "bg-sky-600 border-sky-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-sky-400"
+                        }`}
+                      >
+                        <Maximize2 className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-label={`Animate to Frame: slot ${slot.frameIndex}`}
+                        aria-expanded={transitionOpen}
+                        title="Animate to Frame (V)"
+                        data-testid={`grid-transition-${slot.frameIndex}`}
+                        onClick={() => togglePanel("transition", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          transitionOpen
+                            ? "bg-amber-600 border-amber-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
+                        }`}
+                      >
+                        <Film className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
+                        aria-label={`Review & pin-comments: slot ${slot.frameIndex}`}
+                        aria-expanded={commentsOpen}
+                        title="Client pin-comments & approval"
+                        data-testid={`grid-comments-${slot.frameIndex}`}
+                        onClick={() => togglePanel("comments", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border px-1 py-[2px] leading-none flex items-center gap-0.5 cursor-pointer ${
+                          commentsOpen
+                            ? "bg-emerald-600 border-emerald-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
+                        }`}
+                      >
+                        <MessageSquare className="w-2.5 h-2.5" />
+                        {frameComments.length > 0 && (
+                          <span className="font-mono text-[8px] font-semibold">
+                            {openCommentCount > 0 ? openCommentCount : frameComments.length}
+                          </span>
+                        )}
+                      </button>
+                    )}
                     <select
                       aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
                       data-testid={`grid-move-${slot.frameIndex}`}
@@ -1047,7 +1218,7 @@ export default function GridCanvas({
                         const target = Number(event.target.value);
                         if (Number.isInteger(target)) swapSlots(slot.frameIndex, target);
                       }}
-                      className="rounded bg-black/70 border border-slate-700 text-[10px] text-slate-200 px-1 py-0.5 opacity-0 group-hover:opacity-100 focus:opacity-100 group-focus-within:opacity-100 transition"
+                      className="pointer-events-auto shrink-0 w-[50px] rounded bg-black/70 border border-slate-700 text-[9px] leading-none text-slate-200 px-0.5 py-[2px]"
                     >
                       <option value="">Move to…</option>
                       {slots
@@ -1058,64 +1229,11 @@ export default function GridCanvas({
                           </option>
                         ))}
                     </select>
-                  )}
-                  {bestUpscale && (
-                    <span
-                      title={`A ${bestUpscale.resolutionTier} export of this tile exists`}
-                      data-testid={`grid-upscale-badge-${slot.frameIndex}`}
-                      className="px-1 py-0.5 rounded bg-sky-600/90 border border-sky-300 font-mono font-semibold"
-                    >
-                      {bestUpscale.resolutionTier}
-                    </span>
-                  )}
-                  {derivedBadge && (
-                    <span
-                      title={
-                        derivedBadge === "D+C"
-                          ? "A depth map and a cutout of this tile exist"
-                          : derivedBadge === "D"
-                            ? "A depth map of this tile exists"
-                            : "A cutout of this tile exists"
-                      }
-                      data-testid={`grid-derived-badge-${slot.frameIndex}`}
-                      className="px-1 py-0.5 rounded bg-violet-600/90 border border-violet-300 font-mono font-semibold"
-                    >
-                      {derivedBadge}
-                    </span>
-                  )}
-                  {approvalStatus !== "pending" && (
-                    <span
-                      title={
-                        approvalStatus === "approved" ? "Tile approved in review" : "Tile marked revision needed"
-                      }
-                      data-testid={`grid-approval-badge-${slot.frameIndex}`}
-                      className={`px-1 py-0.5 rounded border font-semibold ${
-                        approvalStatus === "approved"
-                          ? "bg-emerald-600/90 border-emerald-300 text-white"
-                          : "bg-amber-600/90 border-amber-300 text-white"
-                      }`}
-                    >
-                      {approvalStatus === "approved" ? "Approved" : "Revision"}
-                    </span>
-                  )}
-                  {slot.latencyMs !== undefined && (
-                    <span
-                      title={`Rendered in ${Math.round(slot.latencyMs)}ms`}
-                      data-testid={`grid-tile-latency-${slot.frameIndex}`}
-                      className="px-1 py-0.5 rounded bg-black/70 border border-slate-700 font-mono text-[9px] text-emerald-300"
-                    >
-                      {slot.latencyMs >= 1000
-                        ? `${(slot.latencyMs / 1000).toFixed(1)}s`
-                        : `${Math.round(slot.latencyMs)}ms`}
-                    </span>
-                  )}
-                  {slot.status === "completed" && (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
-                  )}
-                </span>
+                  </div>
+                )}
               </div>
 
-              <div className="relative z-10 bg-black/70 backdrop-blur p-1 rounded text-[10px] text-slate-300 truncate opacity-90 group-hover:opacity-100 transition">
+              <div className="relative z-10 pointer-events-none bg-black/70 backdrop-blur p-1 rounded text-[10px] text-slate-300 truncate opacity-90 group-hover:opacity-100 transition">
                 <div className="font-semibold text-white truncate">
                   {slot.shotType || `Frame ${slot.frameIndex}`}
                 </div>
@@ -1129,6 +1247,27 @@ export default function GridCanvas({
           );
         })}
       </div>
+
+      {editable && inspectSlot && (
+        <TileInspectorPanel
+          key={`${inspectSlot.id ?? inspectSlot.frameIndex}:${inspectSlot.imageUrl ?? ""}:${inspectSlot.previousImageUrl ?? ""}`}
+          tile={inspectSlot}
+          aspectCss={tileAspectCss}
+          approvalStatus={inspectSlotReview?.approvalStatus ?? inspectSlot.approvalStatus ?? "pending"}
+          canNavigatePrev={Boolean(prevInspectSlot?.id)}
+          canNavigateNext={Boolean(nextInspectSlot?.id)}
+          onNavigatePrev={() => {
+            if (prevInspectSlot?.id) setInspectFrameId(prevInspectSlot.id);
+          }}
+          onNavigateNext={() => {
+            if (nextInspectSlot?.id) setInspectFrameId(nextInspectSlot.id);
+          }}
+          onOpenRig={() => togglePanel("rig", inspectSlot.id ?? null)}
+          onOpenInpaint={() => togglePanel("inpaint", inspectSlot.id ?? null)}
+          onOpenUpscale={() => togglePanel("upscale", inspectSlot.id ?? null)}
+          onClose={() => setInspectFrameId(null)}
+        />
+      )}
 
       {editable && rigSlot && (
         <CameraRigPanel
