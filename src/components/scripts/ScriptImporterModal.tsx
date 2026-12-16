@@ -20,6 +20,7 @@ import {
   CUSTOM_PRESET_PREFIX,
   CustomWorkflowPresetDto,
 } from "@/lib/grids/preset-catalog";
+import { toPreviewedBreakdown } from "@/lib/scripts/previewed-breakdown";
 
 const SAMPLE_SCRIPTS = {
   screenplay: `INT. OBSERVATORY LAB - NIGHT
@@ -195,8 +196,11 @@ export default function ScriptImporterModal({
       ...(assetSelection.length > 0 ? { assetLockerTokens: assetSelection } : {}),
     };
 
+    // Send the previewed breakdown back so the server generates exactly the scenes shown here
+    // instead of running a second, independent LLM breakdown.
     if (!planOnly && preview && selectedSceneIndexes.length > 0) {
       body.selectedSceneIndexes = [...selectedSceneIndexes].sort((a, b) => a - b);
+      body.previewedBreakdown = toPreviewedBreakdown(preview);
     }
 
     return body;

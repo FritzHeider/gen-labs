@@ -11,6 +11,8 @@ import {
   getGridById,
 } from "@/lib/db";
 import { GridStreamEvent, gridStreamManager, isTerminalGridEvent } from "@/lib/grids";
+import { SCRIPT_BREAKDOWN_REQUEST_MARKER } from "@/lib/ai/prompts";
+import { toPreviewedBreakdown } from "@/lib/scripts/previewed-breakdown";
 import { useProviderStub } from "../support/provider-env";
 import { MEDIA_ROOT, post, readMedia, removeGridMedia } from "../support/grid-test-helpers";
 
@@ -255,6 +257,115 @@ describe("Task 7.1: AI Script-to-Grid Breakdown API (POST /api/scripts/parse-to-
     expect(stage1Prompt).toContain("Elena Vance");
     expect(stage2Prompt).toContain("Custom Script Slot 1");
     expect(stage2Prompt).toContain("Present in frames: 1, 5, 9");
+  });
+
+  it("generates from the previewed breakdown without a second breakdown LLM call", async () => {
+    const previewRes = await postParse({
+      projectId,
+      scriptText: YOUTUBE_SCRIPT,
+      scriptFormat: "youtube",
+      maxGrids: 3,
+      planOnly: true,
+    });
+    const preview = await previewRes.json();
+    expect(previewRes.status, JSON.stringify(preview)).toBe(200);
+    expect(preview.scenes).toHaveLength(2);
+
+    // A second, independent breakdown would not contain these edits: only the previewed scenes do.
+    preview.scriptTitle = "Previewed Title Only";
+    preview.scenes[1].scene_title = "Previewed Closing Scene";
+    preview.scenes[1].scene_summary = "Summary that exists only in the previewed breakdown.";
+    preview.scenes[1].beats[0].beat_title = "Previewed Opening Beat";
+
+    // Any further breakdown call fails, so generation succeeds only if Stage 1 is not run again.
+    stub().reset();
+    stub().fail({ provider: "openai", bodyIncludes: SCRIPT_BREAKDOWN_REQUEST_MARKER, status: 500, times: Infinity });
+    stub().fail({ provider: "anthropic", bodyIncludes: SCRIPT_BREAKDOWN_REQUEST_MARKER, status: 500, times: Infinity });
+
+    const res = await postParse({
+      projectId,
+      scriptText: YOUTUBE_SCRIPT,
+      scriptFormat: "youtube",
+      maxGrids: 3,
+      selectedSceneIndexes: [2],
+      previewedBreakdown: toPreviewedBreakdown(preview),
+    });
+    const json = await res.json();
+
+    expect(res.status, JSON.stringify(json)).toBe(201);
+    createdBreakdownIds.push(json.breakdownId);
+    for (const grid of json.grids) createdGridIds.push(grid.gridId);
+
+    expect(json.scriptTitle).toBe("Previewed Title Only");
+    expect(json.totalGrids).toBe(1);
+    expect(json.grids.map((g: { sceneIndex: number }) => g.sceneIndex)).toEqual([2]);
+    expect(json.grids[0].sceneTitle).toBe("Previewed Closing Scene");
+    expect(json.grids[0].sceneSummary).toBe("Summary that exists only in the previewed breakdown.");
+    expect(json.grids[0].beats).toEqual(preview.scenes[1].beats);
+    expect(json.meta.provider).toBe("openai");
+
+    const llmRequests = stub().requests.filter((r) => r.provider === "openai" || r.provider === "anthropic");
+    expect(llmRequests).toHaveLength(1);
+    expect(llmRequests.some((r) => (r.userMessage ?? "").includes(SCRIPT_BREAKDOWN_REQUEST_MARKER))).toBe(false);
+    expect(llmRequests[0].userMessage).toContain("Previewed Closing Scene");
+    expect(llmRequests[0].userMessage).toContain("Previewed Opening Beat");
+
+    const stored = await prisma.scriptBreakdown.findUniqueOrThrow({ where: { id: json.breakdownId } });
+    expect(stored.title).toBe("Previewed Title Only");
+    const storedScenes = JSON.parse(stored.breakdownJson).scenes as Array<{ scene_index: number; scene_title: string }>;
+    expect(storedScenes.map((scene) => scene.scene_index)).toEqual([2]);
+    expect(storedScenes[0].scene_title).toBe("Previewed Closing Scene");
+
+    for (const grid of json.grids) {
+      const events = await waitForGridTerminal(grid.gridId);
+      expect(events.at(-1)?.type).toBe("grid_completed");
+    }
+  });
+
+  it("rejects a previewedBreakdown that is malformed, oversized for maxGrids, or sent with planOnly", async () => {
+    const previewRes = await postParse({
+      projectId,
+      scriptText: TWO_SCENE_SCREENPLAY,
+      maxGrids: 2,
+      planOnly: true,
+    });
+    const previewedBreakdown = toPreviewedBreakdown(await previewRes.json());
+    stub().reset();
+    const base = { projectId, scriptText: TWO_SCENE_SCREENPLAY, maxGrids: 2 };
+
+    const withPlanOnly = await postParse({ ...base, planOnly: true, previewedBreakdown });
+    expect(withPlanOnly.status).toBe(400);
+    expect((await withPlanOnly.json()).error).toContain("previewedBreakdown cannot be combined with planOnly");
+
+    const tooManyScenes = await postParse({ ...base, maxGrids: 1, previewedBreakdown });
+    expect(tooManyScenes.status).toBe(400);
+    expect((await tooManyScenes.json()).error).toContain("maxGrids is 1");
+
+    const eightBeats = await postParse({
+      ...base,
+      previewedBreakdown: {
+        ...previewedBreakdown,
+        scenes: previewedBreakdown.scenes.map((scene) => ({ ...scene, beats: scene.beats.slice(0, 8) })),
+      },
+    });
+    expect(eightBeats.status).toBe(400);
+
+    const gapInIndexes = await postParse({
+      ...base,
+      previewedBreakdown: {
+        ...previewedBreakdown,
+        scenes: [previewedBreakdown.scenes[0], { ...previewedBreakdown.scenes[1], scene_index: 4 }],
+      },
+    });
+    expect(gapInIndexes.status).toBe(400);
+
+    const missingScene = await postParse({ ...base, selectedSceneIndexes: [3], previewedBreakdown });
+    expect(missingScene.status).toBe(400);
+    expect((await missingScene.json()).error).toContain("not present in breakdown: 3");
+
+    expect(stub().requests).toHaveLength(0);
+    expect(await prisma.scriptBreakdown.count({ where: { projectId } })).toBe(0);
+    expect(await prisma.gridGeneration.count({ where: { projectId } })).toBe(0);
   });
 
   it("fails over from OpenAI to Anthropic when OpenAI returns 500", async () => {
