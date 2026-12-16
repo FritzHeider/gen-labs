@@ -18,8 +18,10 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  MessageSquare,
   Redo2,
   RotateCcw,
+  Share2,
   Undo2,
 } from "lucide-react";
 import { useGridHistoryStore } from "@/stores/grid-history-store";
@@ -30,6 +32,9 @@ import UpscalePanel from "./UpscalePanel";
 import TransitionPanel from "@/components/video/TransitionPanel";
 import ExportPdfModal from "./ExportPdfModal";
 import ExportAnimaticModal from "./ExportAnimaticModal";
+import ShareReviewModal from "./ShareReviewModal";
+import FrameCommentsPanel from "./FrameCommentsPanel";
+import type { ApprovalStatus, FrameCommentDto } from "@/lib/review/types";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 
@@ -50,6 +55,8 @@ export interface GridSlotState {
   imageUrl?: string;
   /** The picture this tile showed before its last regeneration or inpaint. */
   previousImageUrl?: string | null;
+  approvalStatus?: ApprovalStatus;
+  comments?: FrameCommentDto[];
   status: "idle" | "generating" | "completed" | "failed";
   errorMessage?: string;
   latencyMs?: number;
@@ -60,6 +67,7 @@ export interface GridFrameDto {
   id: string;
   frameIndex: number;
   gridCoordinate: string;
+  approvalStatus?: ApprovalStatus;
   shotType: string;
   lensAndCamera: string;
   focalLengthMm: number;
@@ -70,6 +78,7 @@ export interface GridFrameDto {
   directorNote: string;
   imageUrl: string;
   previousImageUrl?: string | null;
+  comments?: FrameCommentDto[];
 }
 
 export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
@@ -89,6 +98,8 @@ export function slotsFromFrames(frames: GridFrameDto[]): GridSlotState[] {
       directorNote: frame.directorNote,
       imageUrl: frame.imageUrl,
       previousImageUrl: frame.previousImageUrl,
+      approvalStatus: frame.approvalStatus ?? "pending",
+      comments: Array.isArray(frame.comments) ? frame.comments : [],
       status: "completed" as const,
     }));
 }
@@ -208,13 +219,19 @@ export default function GridCanvas({
   /** Frame id of the tile whose upscale / export panel is open. */
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
   const [transitionFrameId, setTransitionFrameId] = useState<string | null>(null);
+  const [commentsFrameId, setCommentsFrameId] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [animaticModalOpen, setAnimaticModalOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
   const [derivedByFrame, setDerivedByFrame] = useState<
     Record<string, { depthMapUrl: string | null; cutoutImageUrl: string | null }>
+  >({});
+  /** Approval status & spatial comments per frame id, kept live with the grid endpoint. */
+  const [reviewByFrame, setReviewByFrame] = useState<
+    Record<string, { approvalStatus: ApprovalStatus; comments: FrameCommentDto[] }>
   >({});
   /** Frame ids of tiles currently showing the picture from before their last regeneration or inpaint. */
   const [showingBefore, setShowingBefore] = useState<string[]>([]);
@@ -251,11 +268,14 @@ export default function GridCanvas({
       if (useGridHistoryStore.getState().gridId !== forGridId || !Array.isArray(frames)) return;
       const next: Record<string, UpscaleRowLike[]> = {};
       const nextDerived: Record<string, { depthMapUrl: string | null; cutoutImageUrl: string | null }> = {};
+      const nextReview: Record<string, { approvalStatus: ApprovalStatus; comments: FrameCommentDto[] }> = {};
       for (const frame of frames as Array<{
         id?: unknown;
         upscales?: unknown;
         depthMapUrl?: unknown;
         cutoutImageUrl?: unknown;
+        approvalStatus?: unknown;
+        comments?: unknown;
       }>) {
         if (typeof frame.id !== "string") continue;
         if (Array.isArray(frame.upscales)) {
@@ -265,9 +285,18 @@ export default function GridCanvas({
           depthMapUrl: typeof frame.depthMapUrl === "string" ? frame.depthMapUrl : null,
           cutoutImageUrl: typeof frame.cutoutImageUrl === "string" ? frame.cutoutImageUrl : null,
         };
+        const status =
+          frame.approvalStatus === "approved" || frame.approvalStatus === "revision_needed"
+            ? frame.approvalStatus
+            : "pending";
+        nextReview[frame.id] = {
+          approvalStatus: status,
+          comments: Array.isArray(frame.comments) ? (frame.comments as FrameCommentDto[]) : [],
+        };
       }
       setUpscalesByFrame(next);
       setDerivedByFrame(nextDerived);
+      setReviewByFrame(nextReview);
     } catch {
       // Network failure: keep the badges as they are
     }
@@ -287,9 +316,12 @@ export default function GridCanvas({
     setBranchError(null);
     setUpscaleFrameId(null);
     setTransitionFrameId(null);
+    setCommentsFrameId(null);
     setExportModalOpen(false);
+    setShareModalOpen(false);
     setUpscalesByFrame({});
     setDerivedByFrame({});
+    setReviewByFrame({});
     setShowingBefore([]);
   }, [gridId]);
 
@@ -300,6 +332,16 @@ export default function GridCanvas({
       void loadUpscales(gridId);
     }
   }, [gridId, editable, loadHistory, loadUpscales]);
+
+  // Refresh review pins, approval badges, and export badges when returning to the Studio tab
+  useEffect(() => {
+    if (!gridId || !editable) return;
+    const onFocus = () => {
+      void loadUpscales(gridId);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [gridId, editable, loadUpscales]);
 
   /** Sends one layout request and applies the layout the server answers with. */
   const requestLayout = useCallback(
@@ -417,17 +459,24 @@ export default function GridCanvas({
     [canEdit, gridId, requestLayout, runLocked]
   );
 
-  /** Opens one of the five tile panels (or closes it when it is open); the others close. */
-  const togglePanel = useCallback((panel: "rig" | "inpaint" | "branch" | "upscale" | "transition", frameId: string | null) => {
-    setRigError(null);
-    setInpaintError(null);
-    setBranchError(null);
-    setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
-    setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
-    setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
-    setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
-    setTransitionFrameId((current) => (panel === "transition" && current !== frameId ? frameId : null));
-  }, []);
+  /** Opens one of the six tile panels (or closes it when it is open); the others close. */
+  const togglePanel = useCallback(
+    (panel: "rig" | "inpaint" | "branch" | "upscale" | "transition" | "comments", frameId: string | null) => {
+      setRigError(null);
+      setInpaintError(null);
+      setBranchError(null);
+      setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
+      setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
+      setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
+      setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
+      setTransitionFrameId((current) => (panel === "transition" && current !== frameId ? frameId : null));
+      setCommentsFrameId((current) => (panel === "comments" && current !== frameId ? frameId : null));
+      if (panel === "comments" && frameId && gridId) {
+        void loadUpscales(gridId);
+      }
+    },
+    [gridId, loadUpscales]
+  );
 
   /** Starts a new grid from one tile; an API error is shown in the panel and this grid stays. */
   const applyBranch = useCallback(
@@ -548,6 +597,8 @@ export default function GridCanvas({
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
   const upscaleSlot = upscaleFrameId ? slots.find((slot) => slot.id === upscaleFrameId) : undefined;
   const transitionSlot = transitionFrameId ? slots.find((slot) => slot.id === transitionFrameId) : undefined;
+  const commentsSlot = commentsFrameId ? slots.find((slot) => slot.id === commentsFrameId) : undefined;
+  const commentsSlotReview = commentsSlot?.id ? reviewByFrame[commentsSlot.id] : undefined;
   const zipClass =
     "px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5";
 
@@ -647,6 +698,21 @@ export default function GridCanvas({
             <Clapperboard className="w-3.5 h-3.5 text-amber-400" />
             Animatic / NLE
           </button>
+          <button
+            type="button"
+            onClick={() => setShareModalOpen(true)}
+            disabled={!editable || !gridId}
+            title={
+              editable && gridId
+                ? "Create client review share links with optional password and spatial pin-comments"
+                : "Available once the grid is completed"
+            }
+            data-testid="grid-share-open"
+            className={`${zipClass} hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer`}
+          >
+            <Share2 className="w-3.5 h-3.5 text-emerald-400" />
+            Share / Review
+          </button>
           {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
         </div>
       </div>
@@ -673,10 +739,15 @@ export default function GridCanvas({
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
           const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
+          const commentsOpen = Boolean(slot.id) && slot.id === commentsFrameId;
           const bestUpscale =
             slot.id && slot.imageUrl ? pickBestUpscale(upscalesByFrame[slot.id] ?? [], slot.imageUrl) : null;
           // Only for the picture the tile shows now: a regenerated tile loses the badge at once
           const derivedBadge = slot.id ? derivedBadgeLabel(slot, derivedByFrame[slot.id]) : null;
+          const frameReview = slot.id ? reviewByFrame[slot.id] : undefined;
+          const approvalStatus: ApprovalStatus = frameReview?.approvalStatus ?? slot.approvalStatus ?? "pending";
+          const frameComments = frameReview?.comments ?? slot.comments ?? [];
+          const openCommentCount = frameComments.filter((comment) => !comment.resolved).length;
           return (
             <div
               key={slot.id ?? `slot-${slot.frameIndex}`}
@@ -883,6 +954,28 @@ export default function GridCanvas({
                       <Film className="w-3 h-3" />
                     </button>
                   )}
+                  {editable && slot.id && slot.imageUrl && (
+                    <button
+                      type="button"
+                      aria-label={`Review & pin-comments: slot ${slot.frameIndex}`}
+                      aria-expanded={commentsOpen}
+                      title="Client pin-comments & approval"
+                      data-testid={`grid-comments-${slot.frameIndex}`}
+                      onClick={() => togglePanel("comments", slot.id ?? null)}
+                      className={`rounded border px-1 py-0.5 flex items-center gap-1 cursor-pointer ${
+                        commentsOpen
+                          ? "bg-emerald-600 border-emerald-300 text-white"
+                          : "bg-black/70 border-slate-700 text-slate-200 hover:border-emerald-400"
+                      }`}
+                    >
+                      <MessageSquare className="w-3 h-3" />
+                      {frameComments.length > 0 && (
+                        <span className="font-mono text-[9px] font-semibold">
+                          {openCommentCount > 0 ? openCommentCount : frameComments.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
                   {editable && (
                     <select
                       aria-label={`Move tile in slot ${slot.frameIndex} to slot`}
@@ -927,6 +1020,21 @@ export default function GridCanvas({
                       className="px-1 py-0.5 rounded bg-violet-600/90 border border-violet-300 font-mono font-semibold"
                     >
                       {derivedBadge}
+                    </span>
+                  )}
+                  {approvalStatus !== "pending" && (
+                    <span
+                      title={
+                        approvalStatus === "approved" ? "Tile approved in review" : "Tile marked revision needed"
+                      }
+                      data-testid={`grid-approval-badge-${slot.frameIndex}`}
+                      className={`px-1 py-0.5 rounded border font-semibold ${
+                        approvalStatus === "approved"
+                          ? "bg-emerald-600/90 border-emerald-300 text-white"
+                          : "bg-amber-600/90 border-amber-300 text-white"
+                      }`}
+                    >
+                      {approvalStatus === "approved" ? "Approved" : "Revision"}
                     </span>
                   )}
                   {slot.status === "completed" && (
@@ -1025,6 +1133,25 @@ export default function GridCanvas({
         />
       )}
 
+      {editable && commentsSlot?.id && commentsSlot.imageUrl && (
+        <FrameCommentsPanel
+          key={`${commentsSlot.id}:${commentsSlot.imageUrl}`}
+          tile={{
+            id: commentsSlot.id,
+            frameIndex: commentsSlot.frameIndex,
+            shotType: commentsSlot.shotType,
+            imageUrl: commentsSlot.imageUrl,
+            approvalStatus: commentsSlotReview?.approvalStatus ?? commentsSlot.approvalStatus ?? "pending",
+            comments: commentsSlotReview?.comments ?? commentsSlot.comments ?? [],
+          }}
+          aspectCss={tileAspectCss}
+          onUpdated={() => {
+            if (gridId) void loadUpscales(gridId);
+          }}
+          onClose={() => setCommentsFrameId(null)}
+        />
+      )}
+
       {editable && history.length > 0 && (
         <div className="space-y-2" data-testid="grid-history">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
@@ -1071,6 +1198,12 @@ export default function GridCanvas({
         slots={slots}
         defaultProjectTitle={projectTitle}
         onClose={() => setAnimaticModalOpen(false)}
+      />
+      <ShareReviewModal
+        open={shareModalOpen}
+        gridId={gridId}
+        projectTitle={projectTitle}
+        onClose={() => setShareModalOpen(false)}
       />
     </div>
   );

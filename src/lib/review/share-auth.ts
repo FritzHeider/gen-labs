@@ -1,0 +1,176 @@
+import crypto from "node:crypto";
+
+const SCRYPT_PREFIX = "scrypt";
+const SALT_BYTES = 16;
+const KEY_BYTES = 64;
+const DEFAULT_TTL_SECONDS = 12 * 3600;
+
+declare global {
+  var __gridforgeShareTokenSecret: string | undefined;
+}
+
+function getShareTokenSecret(): string {
+  const configured = process.env.SHARE_TOKEN_SECRET?.trim() || process.env.AUTH_SECRET?.trim();
+  if (configured) return configured;
+  if (!globalThis.__gridforgeShareTokenSecret) {
+    globalThis.__gridforgeShareTokenSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return globalThis.__gridforgeShareTokenSecret;
+}
+
+function hashDigestPrefix(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Hashes a client-review share password using Node built-in scrypt with a random 16-byte salt.
+ */
+export function hashSharePassword(password: string): string {
+  const saltHex = crypto.randomBytes(SALT_BYTES).toString("hex");
+  const derived = crypto.scryptSync(password, saltHex, KEY_BYTES);
+  return `${SCRYPT_PREFIX}$${saltHex}$${derived.toString("hex")}`;
+}
+
+/**
+ * Verifies a plaintext password against a stored `scrypt$<salt>$<hash>` string in constant time.
+ */
+export function verifySharePassword(password: string, storedHash: string): boolean {
+  if (!password || !storedHash) return false;
+  const parts = storedHash.split("$");
+  if (parts.length !== 3 || parts[0] !== SCRYPT_PREFIX) return false;
+  const [, saltHex, hashHex] = parts;
+  if (
+    saltHex.length !== SALT_BYTES * 2 ||
+    hashHex.length !== KEY_BYTES * 2 ||
+    !/^[0-9a-f]+$/i.test(saltHex) ||
+    !/^[0-9a-f]+$/i.test(hashHex)
+  ) {
+    return false;
+  }
+
+  try {
+    const expected = Buffer.from(hashHex, "hex");
+    const actual = crypto.scryptSync(password, saltHex, KEY_BYTES);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+interface ReviewTokenPayload {
+  sid: string;
+  ph: string;
+  exp: number;
+}
+
+/**
+ * Issues a signed HMAC-SHA256 access token scoped to one ShareLink and bound to its passwordHash.
+ */
+export function signReviewAccessToken(
+  shareLink: { id: string; passwordHash: string },
+  ttlSeconds = DEFAULT_TTL_SECONDS
+): string {
+  const payload: ReviewTokenPayload = {
+    sid: shareLink.id,
+    ph: hashDigestPrefix(shareLink.passwordHash),
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const signature = crypto
+    .createHmac("sha256", getShareTokenSecret())
+    .update(encodedPayload, "utf8")
+    .digest("base64url");
+  return `${encodedPayload}.${signature}`;
+}
+
+/**
+ * Validates a signed review access token against the target ShareLink's id, passwordHash digest, and expiry.
+ */
+export function verifyReviewAccessToken(
+  tokenStr: string | null | undefined,
+  shareLink: { id: string; passwordHash: string }
+): boolean {
+  if (!tokenStr || typeof tokenStr !== "string") return false;
+  const dotIdx = tokenStr.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === tokenStr.length - 1) return false;
+
+  const encodedPayload = tokenStr.slice(0, dotIdx);
+  const providedSig = tokenStr.slice(dotIdx + 1);
+  if (!encodedPayload || !providedSig) return false;
+
+  const expectedSig = crypto
+    .createHmac("sha256", getShareTokenSecret())
+    .update(encodedPayload, "utf8")
+    .digest("base64url");
+
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as Partial<ReviewTokenPayload>;
+    if (parsed.sid !== shareLink.id) return false;
+    if (parsed.ph !== hashDigestPrefix(shareLink.passwordHash)) return false;
+    if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp)) return false;
+    return parsed.exp > Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
+}
+
+export function reviewCookieName(shareLinkId: string): string {
+  return `gf_review_${shareLinkId}`;
+}
+
+export function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto) return forwardedProto === "https";
+  return req.url.toLowerCase().startsWith("https://");
+}
+
+export function buildReviewCookieOptions(req: Request, ttlSeconds = DEFAULT_TTL_SECONDS) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    path: "/",
+    maxAge: ttlSeconds,
+    secure: process.env.NODE_ENV === "production" && isHttpsRequest(req),
+  };
+}
+
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  const pairs = cookieHeader.split(";");
+  for (const pair of pairs) {
+    const eqIndex = pair.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = pair.slice(0, eqIndex).trim();
+    if (key !== name) continue;
+    const rawValue = pair.slice(eqIndex + 1).trim();
+    try {
+      return decodeURIComponent(rawValue);
+    } catch {
+      return rawValue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a review access token from `x-review-token`, `Authorization: Bearer ...`, or the HttpOnly cookie.
+ */
+export function extractReviewAccessToken(req: Request, shareLinkId: string): string | null {
+  const headerToken = req.headers.get("x-review-token")?.trim();
+  if (headerToken) return headerToken;
+
+  const authHeader = req.headers.get("authorization")?.trim();
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+
+  return parseCookieValue(req.headers.get("cookie"), reviewCookieName(shareLinkId));
+}

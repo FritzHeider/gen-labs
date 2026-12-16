@@ -24,9 +24,21 @@ export async function createFrameComment(data: CreateFrameCommentInput) {
   });
 }
 
-export async function getCommentsByFrame(frameId: string) {
+export async function getFrameCommentById(id: string) {
+  return prisma.frameComment.findUnique({
+    where: { id },
+    include: {
+      frame: true,
+    },
+  });
+}
+
+export async function getCommentsByFrame(frameId: string, resolvedFilter?: boolean) {
   return prisma.frameComment.findMany({
-    where: { frameId },
+    where: {
+      frameId,
+      ...(resolvedFilter !== undefined ? { resolved: resolvedFilter } : {}),
+    },
     orderBy: { createdAt: "asc" },
   });
 }

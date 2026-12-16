@@ -52,6 +52,16 @@ declare module "lucide-react" {
   export const Clapperboard: LucideIcon;
   export const Upload: LucideIcon;
   export const Image: LucideIcon;
+  export const Clock: LucideIcon;
+  export const MapPin: LucideIcon;
+  export const MessageSquare: LucideIcon;
+  export const Send: LucideIcon;
+  export const Check: LucideIcon;
+  export const Copy: LucideIcon;
+  export const ExternalLink: LucideIcon;
+  export const Link2: LucideIcon;
+  export const Shield: LucideIcon;
+  export const ShieldCheck: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

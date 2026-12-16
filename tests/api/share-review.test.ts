@@ -1,0 +1,372 @@
+import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { GET as listShareRoute, POST as createShareRoute } from "@/app/api/grids/[gridId]/share/route";
+import { DELETE as deleteShareRoute } from "@/app/api/grids/[gridId]/share/[shareId]/route";
+import { GET as getReviewRoute } from "@/app/api/review/[token]/route";
+import { POST as verifyReviewRoute } from "@/app/api/review/[token]/verify/route";
+import {
+  GET as listCommentsRoute,
+  POST as createCommentRoute,
+} from "@/app/api/frames/[frameId]/comments/route";
+import {
+  PATCH as patchCommentRoute,
+  DELETE as deleteCommentRoute,
+} from "@/app/api/frames/[frameId]/comments/[commentId]/route";
+import { PATCH as patchApprovalRoute } from "@/app/api/frames/[frameId]/approval/route";
+import { prisma, createProject, createGrid, getGridById } from "@/lib/db";
+import { gridStreamManager } from "@/lib/grids";
+import { useProviderStub } from "../support/provider-env";
+import { makeCompletedGrid, post, removeGridMedia } from "../support/grid-test-helpers";
+
+let projectId: string;
+
+const callCreateShare = (gridId: string, body?: unknown, raw?: string) =>
+  createShareRoute(post(`http://localhost:3000/api/grids/${gridId}/share`, body, raw), {
+    params: Promise.resolve({ gridId }),
+  });
+
+const callListShare = (gridId: string) =>
+  listShareRoute(new Request(`http://localhost:3000/api/grids/${gridId}/share`), {
+    params: Promise.resolve({ gridId }),
+  });
+
+const callDeleteShare = (gridId: string, shareId: string) =>
+  deleteShareRoute(
+    new Request(`http://localhost:3000/api/grids/${gridId}/share/${shareId}`, { method: "DELETE" }),
+    { params: Promise.resolve({ gridId, shareId }) }
+  );
+
+const callGetReview = (token: string, headers: Record<string, string> = {}) =>
+  getReviewRoute(new Request(`http://localhost:3000/api/review/${token}`, { headers }), {
+    params: Promise.resolve({ token }),
+  });
+
+const callVerifyReview = (token: string, body?: unknown, raw?: string) =>
+  verifyReviewRoute(post(`http://localhost:3000/api/review/${token}/verify`, body, raw), {
+    params: Promise.resolve({ token }),
+  });
+
+const callListComments = (frameId: string, query = "") =>
+  listCommentsRoute(new Request(`http://localhost:3000/api/frames/${frameId}/comments${query}`), {
+    params: Promise.resolve({ frameId }),
+  });
+
+const callCreateComment = (
+  frameId: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+  raw?: string
+) =>
+  createCommentRoute(
+    new Request(`http://localhost:3000/api/frames/${frameId}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: raw ?? (body === undefined ? undefined : JSON.stringify(body)),
+    }),
+    { params: Promise.resolve({ frameId }) }
+  );
+
+const callPatchComment = (frameId: string, commentId: string, body: unknown) =>
+  patchCommentRoute(
+    new Request(`http://localhost:3000/api/frames/${frameId}/comments/${commentId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ frameId, commentId }) }
+  );
+
+const callDeleteComment = (frameId: string, commentId: string) =>
+  deleteCommentRoute(
+    new Request(`http://localhost:3000/api/frames/${frameId}/comments/${commentId}`, {
+      method: "DELETE",
+    }),
+    { params: Promise.resolve({ frameId, commentId }) }
+  );
+
+const callPatchApproval = (
+  frameId: string,
+  body: unknown,
+  headers: Record<string, string> = {}
+) =>
+  patchApprovalRoute(
+    new Request(`http://localhost:3000/api/frames/${frameId}/approval`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ frameId }) }
+  );
+
+describe("Client Review Share Links & Frame Pin-Comments API (task 8.1)", { timeout: 120000 }, () => {
+  useProviderStub();
+
+  beforeAll(async () => {
+    const project = await createProject({
+      title: "Client Review Integration Project",
+      studioBrand: "APEX PICTURES",
+    });
+    projectId = project.id;
+  });
+
+  afterEach(() => {
+    gridStreamManager.resetAll();
+  });
+
+  afterAll(async () => {
+    const grids = await prisma.gridGeneration.findMany({ where: { projectId }, select: { id: true } });
+    await removeGridMedia(grids.map((g) => g.id));
+    await prisma.project.deleteMany({ where: { id: projectId } });
+  });
+
+  it("creates, lists, and revokes share links without leaking passwordHash", async () => {
+    const grid = await makeCompletedGrid(projectId);
+    const otherGrid = await makeCompletedGrid(projectId);
+
+    const openRes = await callCreateShare(grid.id, {});
+    expect(openRes.status).toBe(201);
+    const openJson = await openRes.json();
+    expect(openJson.data.gridId).toBe(grid.id);
+    expect(openJson.data.passwordProtected).toBe(false);
+    expect(openJson.data.allowComment).toBe(true);
+    expect("passwordHash" in openJson.data).toBe(false);
+
+    const pwRes = await callCreateShare(grid.id, {
+      password: "ReviewPassword99",
+      allowComment: false,
+      expiresInHours: 48,
+    });
+    expect(pwRes.status).toBe(201);
+    const pwJson = await pwRes.json();
+    expect(pwJson.data.passwordProtected).toBe(true);
+    expect(pwJson.data.allowComment).toBe(false);
+    expect(pwJson.data.expiresAt).toBeTruthy();
+    expect("passwordHash" in pwJson.data).toBe(false);
+
+    const listRes = await callListShare(grid.id);
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json();
+    expect(listJson.data).toHaveLength(2);
+
+    // Cross-grid revocation is refused with 404
+    const crossRevokeRes = await callDeleteShare(otherGrid.id, openJson.data.id);
+    expect(crossRevokeRes.status).toBe(404);
+
+    // Valid revocation removes the link
+    const revokeRes = await callDeleteShare(grid.id, openJson.data.id);
+    expect(revokeRes.status).toBe(200);
+    expect((await callGetReview(openJson.data.token)).status).toBe(404);
+  });
+
+  it("validates share link creation preconditions (404, 409, 400)", async () => {
+    const grid = await makeCompletedGrid(projectId);
+    const generatingGrid = await createGrid({
+      projectId,
+      userPrompt: "Still generating",
+      globalStyleJson: "{}",
+      status: "generating",
+    });
+
+    expect((await callCreateShare("missing_grid", {})).status).toBe(404);
+    expect((await callListShare("missing_grid")).status).toBe(404);
+    expect((await callCreateShare(generatingGrid.id, {})).status).toBe(409);
+    expect((await callCreateShare(grid.id, undefined, "{bad-json")).status).toBe(400);
+    expect(
+      (await callCreateShare(grid.id, { expiresAt: new Date(Date.now() - 60_000).toISOString() })).status
+    ).toBe(400);
+    expect((await callCreateShare(grid.id, { password: "" })).status).toBe(400);
+  });
+
+  it("enforces password protection, cookie/token unlock, sanitization, and expiry on /api/review/[token]", async () => {
+    const grid = await makeCompletedGrid(projectId);
+
+    // Unprotected link returns sanitized payload without internal prompts or secrets
+    const openCreate = await (await callCreateShare(grid.id, {})).json();
+    const openReviewRes = await callGetReview(openCreate.data.token);
+    expect(openReviewRes.status).toBe(200);
+    const openReviewJson = await openReviewRes.json();
+    expect(openReviewJson.data.frames).toHaveLength(9);
+    expect("passwordHash" in openReviewJson.data).toBe(false);
+    expect("globalStyleJson" in openReviewJson.data.grid).toBe(false);
+    expect("assetTokenIds" in openReviewJson.data.grid).toBe(false);
+    expect("generationPrompt" in openReviewJson.data.frames[0]).toBe(false);
+
+    // Password-protected link blocks frames when unauthenticated
+    const pwCreate = await (await callCreateShare(grid.id, { password: "TopSecretPassword" })).json();
+    const lockedRes = await callGetReview(pwCreate.data.token);
+    expect(lockedRes.status).toBe(401);
+    const lockedJson = await lockedRes.json();
+    expect(lockedJson.requiresPassword).toBe(true);
+    expect(lockedJson.meta.projectTitle).toBe("Client Review Integration Project");
+    expect("frames" in lockedJson).toBe(false);
+    expect("data" in lockedJson).toBe(false);
+
+    // Wrong password returns 401
+    const wrongVerify = await callVerifyReview(pwCreate.data.token, { password: "WrongPassword" });
+    expect(wrongVerify.status).toBe(401);
+
+    // Correct password sets HttpOnly cookie and returns reviewAccessToken + frames
+    const okVerify = await callVerifyReview(pwCreate.data.token, { password: "TopSecretPassword" });
+    expect(okVerify.status).toBe(200);
+    const setCookieHeader = okVerify.headers.get("set-cookie") ?? "";
+    expect(setCookieHeader).toContain(`gf_review_${pwCreate.data.id}=`);
+    expect(setCookieHeader.toLowerCase()).toContain("httponly");
+    const okVerifyJson = await okVerify.json();
+    expect(okVerifyJson.reviewAccessToken).toBeTruthy();
+    expect(okVerifyJson.data.frames).toHaveLength(9);
+
+    // Subsequent GET with x-review-token OR cookie succeeds
+    expect(
+      (await callGetReview(pwCreate.data.token, { "x-review-token": okVerifyJson.reviewAccessToken })).status
+    ).toBe(200);
+    const cookiePair = setCookieHeader.split(";")[0];
+    expect((await callGetReview(pwCreate.data.token, { cookie: cookiePair })).status).toBe(200);
+
+    // Expired link returns 410 on GET and POST /verify
+    await prisma.shareLink.update({
+      where: { id: pwCreate.data.id },
+      data: { expiresAt: new Date(Date.now() - 5000) },
+    });
+    expect((await callGetReview(pwCreate.data.token, { cookie: cookiePair })).status).toBe(410);
+    expect((await callVerifyReview(pwCreate.data.token, { password: "TopSecretPassword" })).status).toBe(410);
+    expect((await callGetReview("unknown_review_token")).status).toBe(404);
+  });
+
+  it("supports studio and client spatial pin-comments, resolve/delete, approval toggles, and adversarial guardrails", async () => {
+    const gridA = await makeCompletedGrid(projectId);
+    const gridB = await makeCompletedGrid(projectId);
+    const frameA1 = gridA.frames[0];
+    const frameB1 = gridB.frames[0];
+
+    // Studio comment CRUD
+    const studioCommentRes = await callCreateComment(frameA1.id, {
+      authorName: "Director Sam",
+      posX: 0.25,
+      posY: 0.75,
+      body: "Push lighting key warmer here",
+    });
+    expect(studioCommentRes.status).toBe(201);
+    const studioComment = (await studioCommentRes.json()).data;
+
+    const listAll = await callListComments(frameA1.id);
+    expect(listAll.status).toBe(200);
+    expect((await listAll.json()).data).toHaveLength(1);
+    const resolvedOnlyRes = await callListComments(frameA1.id, "?resolved=true");
+    expect(resolvedOnlyRes.status).toBe(200);
+    expect((await resolvedOnlyRes.json()).data).toEqual([]);
+    expect((await callListComments(frameA1.id, "?resolved=bad")).status).toBe(400);
+
+    // Resolve and update body
+    const resolveRes = await callPatchComment(frameA1.id, studioComment.id, {
+      resolved: true,
+      body: "Key light adjusted to 3200K",
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedData = (await resolveRes.json()).data;
+    expect(resolvedData.resolved).toBe(true);
+    expect(resolvedData.body).toBe("Key light adjusted to 3200K");
+
+    // Cross-frame comment IDOR refused
+    expect((await callPatchComment(frameB1.id, studioComment.id, { resolved: false })).status).toBe(404);
+    expect((await callDeleteComment(frameB1.id, studioComment.id)).status).toBe(404);
+
+    // Out-of-bounds spatial coordinates refused
+    expect(
+      (
+        await callCreateComment(frameA1.id, {
+          authorName: "Client",
+          posX: 1.5,
+          posY: 0.5,
+          body: "Too far right",
+        })
+      ).status
+    ).toBe(400);
+
+    // Password-protected share link actions
+    const pwShare = await (await callCreateShare(gridA.id, { password: "ClientPass" })).json();
+    const verifyJson = await (await callVerifyReview(pwShare.data.token, { password: "ClientPass" })).json();
+    const accessToken = verifyJson.reviewAccessToken as string;
+
+    // Missing access token -> 401
+    expect(
+      (
+        await callCreateComment(frameA1.id, {
+          authorName: "Client",
+          posX: 0.3,
+          posY: 0.4,
+          body: "Unauthenticated attempt",
+          shareToken: pwShare.data.token,
+        })
+      ).status
+    ).toBe(401);
+
+    // Cross-grid IDOR using Grid A shareToken on Grid B frame -> 404
+    expect(
+      (
+        await callCreateComment(
+          frameB1.id,
+          {
+            authorName: "Client",
+            posX: 0.3,
+            posY: 0.4,
+            body: "Wrong grid",
+            shareToken: pwShare.data.token,
+          },
+          { "x-review-token": accessToken }
+        )
+      ).status
+    ).toBe(404);
+
+    // Authenticated client comment succeeds -> 201
+    const clientCommentRes = await callCreateComment(
+      frameA1.id,
+      {
+        authorName: "Client Dana",
+        posX: 0.62,
+        posY: 0.38,
+        body: "Great framing on subject",
+        shareToken: pwShare.data.token,
+      },
+      { "x-review-token": accessToken }
+    );
+    expect(clientCommentRes.status).toBe(201);
+
+    // Disabled-comment link blocks comment (403) but still allows approval toggle (200)
+    const noCommentShare = await (
+      await callCreateShare(gridA.id, { allowComment: false })
+    ).json();
+    expect(
+      (
+        await callCreateComment(frameA1.id, {
+          authorName: "Client",
+          posX: 0.5,
+          posY: 0.5,
+          body: "Should be blocked",
+          shareToken: noCommentShare.data.token,
+        })
+      ).status
+    ).toBe(403);
+
+    const approveRes = await callPatchApproval(frameA1.id, {
+      approvalStatus: "approved",
+      shareToken: noCommentShare.data.token,
+    });
+    expect(approveRes.status).toBe(200);
+    expect((await approveRes.json()).data.approvalStatus).toBe("approved");
+
+    const revisionRes = await callPatchApproval(
+      gridA.frames[1].id,
+      { approvalStatus: "revision_needed", shareToken: pwShare.data.token },
+      { "x-review-token": accessToken }
+    );
+    expect(revisionRes.status).toBe(200);
+
+    const refreshedGrid = await getGridById(gridA.id);
+    expect(refreshedGrid?.frames[0].approvalStatus).toBe("approved");
+    expect(refreshedGrid?.frames[1].approvalStatus).toBe("revision_needed");
+    expect(refreshedGrid?.frames[0].comments).toHaveLength(2);
+
+    // Delete studio comment
+    expect((await callDeleteComment(frameA1.id, studioComment.id)).status).toBe(200);
+    expect((await (await callListComments(frameA1.id)).json()).data).toHaveLength(1);
+  });
+});

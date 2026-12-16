@@ -49,6 +49,7 @@ model GridGeneration {
   createdAt         DateTime             @default(now())
   frames            GridFrame[]
   history           GridActionHistory[]
+  shareLinks        ShareLink[]
 }
 
 model GridFrame {
@@ -181,14 +182,19 @@ model CustomWorkflowPreset {
 }
 
 model ShareLink {
-  id           String    @id @default(cuid())
+  id           String          @id @default(cuid())
   projectId    String
-  project      Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  token        String    @unique
+  project      Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  gridId       String?
+  grid         GridGeneration? @relation(fields: [gridId], references: [id], onDelete: Cascade)
+  token        String          @unique
   passwordHash String?
-  allowComment Boolean   @default(true)
+  allowComment Boolean         @default(true)
   expiresAt    DateTime?
-  createdAt    DateTime  @default(now())
+  createdAt    DateTime        @default(now())
+
+  @@index([projectId])
+  @@index([gridId])
 }
 
 model FrameComment {

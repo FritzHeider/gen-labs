@@ -15,6 +15,7 @@ export interface UpdateProjectInput {
 
 export interface CreateShareLinkInput {
   projectId: string;
+  gridId?: string | null;
   token?: string;
   passwordHash?: string | null;
   allowComment?: boolean;
@@ -83,6 +84,7 @@ export async function createShareLink(data: CreateShareLinkInput) {
   return prisma.shareLink.create({
     data: {
       projectId: data.projectId,
+      gridId: data.gridId ?? null,
       token,
       passwordHash: data.passwordHash ?? null,
       allowComment: data.allowComment ?? true,
@@ -90,7 +92,25 @@ export async function createShareLink(data: CreateShareLinkInput) {
     },
     include: {
       project: true,
+      grid: true,
     },
+  });
+}
+
+export async function getShareLinkById(id: string) {
+  return prisma.shareLink.findUnique({
+    where: { id },
+    include: {
+      project: true,
+      grid: true,
+    },
+  });
+}
+
+export async function listShareLinksByGrid(gridId: string) {
+  return prisma.shareLink.findMany({
+    where: { gridId },
+    orderBy: { createdAt: "desc" },
   });
 }
 
@@ -98,9 +118,23 @@ export async function getShareLinkByToken(token: string) {
   return prisma.shareLink.findUnique({
     where: { token },
     include: {
+      grid: {
+        include: {
+          project: true,
+          frames: {
+            orderBy: { frameIndex: "asc" },
+            include: {
+              comments: {
+                orderBy: { createdAt: "asc" },
+              },
+            },
+          },
+        },
+      },
       project: {
         include: {
           grids: {
+            orderBy: { createdAt: "desc" },
             include: {
               frames: {
                 orderBy: { frameIndex: "asc" },
