@@ -1,12 +1,18 @@
 # ralph.yml — GridForge Studio V2 Autonomous Build Configuration
 cli:
   backend: "custom"
-  command: "claude"
+  command: "/opt/homebrew/bin/agy"
   args:
     - "--dangerously-skip-permissions"
     - "--model"
-    - "claude-sonnet-5"
+    - "gemini-4-hydrogen-high"
     - "--print"
+
+# agy prints only when it finishes, so allow long silent iterations.
+# Ralph has no "custom" adapter key; custom backends use the claude entry.
+adapters:
+  claude:
+    timeout: 3600
 
 event_loop:
   prompt_file: "PROMPT.md"
