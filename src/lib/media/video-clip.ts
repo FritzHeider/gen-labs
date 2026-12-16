@@ -109,10 +109,15 @@ async function probeFile(
   if (!(durationSeconds >= minDurationSeconds)) {
     throw new VideoClipError(`the video is shorter than ${minDurationSeconds} s (${durationSeconds.toFixed(2)} s)`);
   }
+  // The container length includes the audio track, and an AAC track runs up to one audio frame
+  // past the video (older ffmpeg builds report it in full), so frames / length understates the frame
+  // rate of a clip with sound. Prefer the rate ffmpeg reports for the video stream itself.
+  const declaredFps = Number(videoLine.match(/, (\d+(?:\.\d+)?) fps[,\s]/)?.[1] ?? 0);
+  const measuredFps = Math.round((frames / durationSeconds) * 1000) / 1000;
   return {
     width: Number(size[1]),
     height: Number(size[2]),
-    fps: Math.round((frames / durationSeconds) * 1000) / 1000,
+    fps: declaredFps > 0 ? declaredFps : measuredFps,
     durationSeconds,
     frames,
     hasAudio: /^\s*Stream #0:\d+.*: Audio: /m.test(inputPart),
@@ -376,7 +381,7 @@ export async function stitchSequenceClips(
       const audioIdx = clipPaths.length;
       filterParts.push(
         `[${audioIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,` +
-          `apad=whole_dur=${durationStr},atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
+          `apad,atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
       );
     }
 
@@ -567,7 +572,7 @@ export async function renderKenBurnsAnimatic(
       const audioIdx = frames.length;
       filterParts.push(
         `[${audioIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,` +
-          `apad=whole_dur=${durationStr},atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
+          `apad,atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
       );
     }
 
