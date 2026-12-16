@@ -89,6 +89,12 @@ declare module "lucide-react" {
   export const AlignRight: LucideIcon;
   export const AlertTriangle: LucideIcon;
   export const Sun: LucideIcon;
+  export const ArrowLeft: LucideIcon;
+  export const ChevronDown: LucideIcon;
+  export const ListTree: LucideIcon;
+  export const Filter: LucideIcon;
+  export const PanelRight: LucideIcon;
+  export const CheckSquare: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

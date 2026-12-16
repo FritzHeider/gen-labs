@@ -704,7 +704,7 @@ export default function StudioHomePage() {
 
   /** Builds a Best-Of grid from pinned frames and shows it. Rejects with the API's error text. */
   const handleCreatePinboard = useCallback(
-    async (request: { sourceFrameIds: string[]; title?: string }) => {
+    async (request: { sourceFrameIds: string[]; title?: string; aspectRatio?: string }) => {
       const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/pinboard-grid`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

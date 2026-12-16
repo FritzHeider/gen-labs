@@ -8,6 +8,7 @@ import {
   Brush,
   Camera,
   CheckCircle2,
+  CheckSquare,
   Clapperboard,
   Download,
   FileText,
@@ -22,6 +23,7 @@ import {
   MessageSquare,
   Monitor,
   Orbit,
+  PanelRight,
   Redo2,
   RotateCcw,
   Share2,
@@ -38,7 +40,9 @@ import ExportPdfModal from "./ExportPdfModal";
 import ExportAnimaticModal from "./ExportAnimaticModal";
 import ShareReviewModal from "./ShareReviewModal";
 import FrameCommentsPanel from "./FrameCommentsPanel";
+import ClientReviewDrawer, { type ClientReviewDrawerSlot } from "@/components/review/ClientReviewDrawer";
 import type { ApprovalStatus, FrameCommentDto } from "@/lib/review/types";
+import { clampNormalizedCoord, computeGridReviewSummary } from "@/lib/review/review-summary";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
@@ -265,6 +269,11 @@ export default function GridCanvas({
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [animaticModalOpen, setAnimaticModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
+  const [reviewDrawerFrameId, setReviewDrawerFrameId] = useState<string | null>(null);
+  const [reviewDraftPin, setReviewDraftPin] = useState<{ posX: number; posY: number } | null>(null);
+  const [highlightedCommentId, setHighlightedCommentId] = useState<string | null>(null);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
@@ -376,6 +385,11 @@ export default function GridCanvas({
     setCommentsFrameId(null);
     setExportModalOpen(false);
     setShareModalOpen(false);
+    setReviewMode(false);
+    setReviewDrawerOpen(false);
+    setReviewDrawerFrameId(null);
+    setReviewDraftPin(null);
+    setHighlightedCommentId(null);
     setUpscalesByFrame({});
     setDerivedByFrame({});
     setReviewByFrame({});
@@ -715,6 +729,21 @@ export default function GridCanvas({
   const transitionSlot = transitionFrameId ? slots.find((slot) => slot.id === transitionFrameId) : undefined;
   const commentsSlot = commentsFrameId ? slots.find((slot) => slot.id === commentsFrameId) : undefined;
   const commentsSlotReview = commentsSlot?.id ? reviewByFrame[commentsSlot.id] : undefined;
+  const reviewDrawerSlots: ClientReviewDrawerSlot[] = slots.flatMap((slot) => {
+    if (!slot.id || !slot.imageUrl) return [];
+    const frameReview = reviewByFrame[slot.id];
+    return [
+      {
+        id: slot.id,
+        frameIndex: slot.frameIndex,
+        shotType: slot.shotType,
+        imageUrl: slot.imageUrl,
+        approvalStatus: frameReview?.approvalStatus ?? slot.approvalStatus ?? "pending",
+        comments: frameReview?.comments ?? slot.comments ?? [],
+      },
+    ];
+  });
+  const reviewSummary = computeGridReviewSummary(reviewDrawerSlots);
   const zipClass =
     "px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5";
 
@@ -816,6 +845,48 @@ export default function GridCanvas({
           </button>
           <button
             type="button"
+            onClick={() => setReviewMode((prev) => !prev)}
+            disabled={!editable || !gridId}
+            aria-pressed={reviewMode}
+            title={
+              editable && gridId
+                ? "Toggle Canvas Pin-Comment Review Mode (click any tile to drop spatial pins)"
+                : "Available once the grid is completed"
+            }
+            data-testid="grid-review-mode-toggle"
+            className={`px-2.5 py-1.5 rounded-md border text-xs flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+              reviewMode
+                ? "bg-emerald-600/20 border-emerald-400 text-emerald-200 font-medium"
+                : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
+            }`}
+          >
+            <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
+            Review Mode
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!reviewDrawerFrameId && reviewDrawerSlots[0]) {
+                setReviewDrawerFrameId(reviewDrawerSlots[0].id);
+              }
+              setReviewDrawerOpen(true);
+            }}
+            disabled={!editable || !gridId}
+            title="Open slide-over Client Review Drawer with approval summary and all-frame pin feed"
+            data-testid="grid-review-drawer-open"
+            className={`${zipClass} hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer`}
+          >
+            <PanelRight className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Review</span>
+            {editable && gridId && (
+              <span className="px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 font-mono text-[10px] text-emerald-300">
+                {reviewSummary.approvedCount}/{reviewSummary.totalFrames}
+                {reviewSummary.unresolvedComments > 0 ? ` • ${reviewSummary.unresolvedComments}p` : ""}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setShareModalOpen(true)}
             disabled={!editable || !gridId}
             title={
@@ -875,7 +946,40 @@ export default function GridCanvas({
         </div>
       )}
 
-      {editable && (
+      {editable && reviewMode && (
+        <div
+          data-testid="grid-review-mode-banner"
+          className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-wrap text-xs text-emerald-200"
+        >
+          <span>
+            <strong>Review Mode active:</strong> Click anywhere on any tile to drop a spatial pin-comment,
+            or click an existing pin badge to inspect it. Tile drag-reorder is paused.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!reviewDrawerFrameId && reviewDrawerSlots[0]) {
+                  setReviewDrawerFrameId(reviewDrawerSlots[0].id);
+                }
+                setReviewDrawerOpen(true);
+              }}
+              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer"
+            >
+              Open Review Drawer
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewMode(false)}
+              className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 text-[11px] cursor-pointer"
+            >
+              Exit Review Mode
+            </button>
+          </div>
+        </div>
+      )}
+
+      {editable && !reviewMode && (
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. Hover or focus a
           tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, 3D stage (C), inpaint
@@ -934,11 +1038,12 @@ export default function GridCanvas({
                   ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move, I to inspect, Space to preview.`
                   : undefined
               }
-              draggable={canEdit && !comparing}
+              draggable={canEdit && !comparing && !reviewMode}
               onDragStart={(event) => {
                 if (
                   !canEdit ||
                   comparing ||
+                  reviewMode ||
                   (event.target instanceof HTMLElement && event.target.closest('[data-no-tile-drag="true"]'))
                 ) {
                   event.preventDefault();
@@ -994,9 +1099,13 @@ export default function GridCanvas({
                               : previewOpen
                                 ? "border-amber-400 ring-1 ring-amber-400/60"
                                 : "border-slate-800 hover:border-indigo-500/50"
-              } ${canEdit && !comparing ? "cursor-grab active:cursor-grabbing" : ""} ${
-                dragFrom === slot.frameIndex ? "opacity-50" : ""
-              }`}
+              } ${
+                reviewMode && editable
+                  ? "cursor-crosshair"
+                  : canEdit && !comparing
+                    ? "cursor-grab active:cursor-grabbing"
+                    : ""
+              } ${dragFrom === slot.frameIndex ? "opacity-50" : ""}`}
             >
               {comparing && slot.previousImageUrl && slot.imageUrl ? (
                 <BeforeAfterSlider
@@ -1109,7 +1218,7 @@ export default function GridCanvas({
                 </div>
 
                 {/* Compact single-row hover / focus-within action toolbar; stays above tile center */}
-                {editable && (
+                {editable && !reviewMode && (
                   <div
                     data-testid={`grid-tile-toolbar-${slot.frameIndex}`}
                     data-no-tile-drag="true"
@@ -1324,6 +1433,65 @@ export default function GridCanvas({
                 )}
               </div>
 
+              {editable && reviewMode && slot.id && slot.imageUrl && (
+                <>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Drop pin-comment on slot ${slot.frameIndex}`}
+                    data-testid={`grid-review-overlay-${slot.frameIndex}`}
+                    onClick={(event) => {
+                      if (!slot.id) return;
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      if (rect.width <= 0 || rect.height <= 0) return;
+                      const posX = clampNormalizedCoord((event.clientX - rect.left) / rect.width);
+                      const posY = clampNormalizedCoord((event.clientY - rect.top) / rect.height);
+                      setReviewDrawerFrameId(slot.id);
+                      setReviewDraftPin({ posX, posY });
+                      setHighlightedCommentId(null);
+                      setReviewDrawerOpen(true);
+                    }}
+                    onKeyDown={(event) => {
+                      if ((event.key === "Enter" || event.key === " ") && slot.id) {
+                        event.preventDefault();
+                        setReviewDrawerFrameId(slot.id);
+                        setReviewDraftPin({ posX: 0.5, posY: 0.5 });
+                        setHighlightedCommentId(null);
+                        setReviewDrawerOpen(true);
+                      }
+                    }}
+                    className="absolute inset-0 z-10 cursor-crosshair bg-emerald-500/5 hover:bg-emerald-500/10 transition"
+                  />
+                  {frameComments.map((comment, idx) => (
+                    <button
+                      key={comment.id}
+                      type="button"
+                      data-testid={`canvas-pin-${comment.id}`}
+                      title={`${comment.authorName}: ${comment.body}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!slot.id) return;
+                        setReviewDrawerFrameId(slot.id);
+                        setReviewDraftPin(null);
+                        setHighlightedCommentId(comment.id);
+                        setReviewDrawerOpen(true);
+                      }}
+                      style={{
+                        left: `${comment.posX * 100}%`,
+                        top: `${comment.posY * 100}%`,
+                      }}
+                      className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full text-[9px] font-bold flex items-center justify-center border-2 shadow-lg cursor-pointer ${
+                        comment.resolved
+                          ? "bg-slate-700 border-slate-300 text-slate-200 opacity-80"
+                          : "bg-emerald-500 border-white text-slate-950"
+                      }`}
+                    >
+                      {idx + 1}
+                    </button>
+                  ))}
+                </>
+              )}
+
               <div className="relative z-10 pointer-events-none bg-black/70 backdrop-blur p-1 rounded text-[10px] text-slate-300 truncate opacity-90 group-hover:opacity-100 transition">
                 <div className="font-semibold text-white truncate">
                   {slot.shotType || `Frame ${slot.frameIndex}`}
@@ -1490,6 +1658,24 @@ export default function GridCanvas({
         slots={slots}
         defaultProjectTitle={projectTitle}
         onClose={() => setAnimaticModalOpen(false)}
+      />
+      <ClientReviewDrawer
+        open={Boolean(editable && reviewDrawerOpen)}
+        gridId={gridId}
+        slots={reviewDrawerSlots}
+        aspectCss={tileAspectCss}
+        activeFrameId={reviewDrawerFrameId}
+        initialDraftPin={reviewDraftPin}
+        highlightedCommentId={highlightedCommentId}
+        onSelectFrame={(frameId) => {
+          setReviewDrawerFrameId(frameId);
+          setReviewDraftPin(null);
+        }}
+        onUpdated={() => {
+          if (gridId) void loadUpscales(gridId);
+        }}
+        onOpenShareModal={() => setShareModalOpen(true)}
+        onClose={() => setReviewDrawerOpen(false)}
       />
       <ShareReviewModal
         open={shareModalOpen}
