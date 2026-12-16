@@ -21,6 +21,7 @@ import GridCanvas, {
   slotsFromFrames,
 } from "@/components/canvas/GridCanvas";
 import PinboardPanel from "@/components/pinboard/PinboardPanel";
+import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
 
 interface CustomPresetOption {
   id: string;
@@ -603,6 +604,7 @@ export default function StudioHomePage() {
     (layout: { slots: GridSlotState[]; compositeGridUrl: string }) => {
       setSlots(layout.slots);
       setCompositeUrl(layout.compositeGridUrl);
+      setGridListVersion((version) => version + 1);
     },
     []
   );
@@ -905,6 +907,26 @@ export default function StudioHomePage() {
               disabled={isGenerating}
               onOpenGrid={(gridId) => void openGrid(gridId)}
               onCreate={handleCreatePinboard}
+            />
+          )}
+
+          {/* Multi-clip video sequence stitcher & AI ambient Foley */}
+          {projectId && (
+            <SequencePanel
+              projectId={projectId}
+              tiles={slots
+                .filter(
+                  (slot): slot is GridSlotState & { id: string; imageUrl: string } =>
+                    slot.status === "completed" && Boolean(slot.id) && Boolean(slot.imageUrl)
+                )
+                .map((slot): SequencePanelTile => ({
+                  id: slot.id,
+                  frameIndex: slot.frameIndex,
+                  shotType: slot.shotType,
+                  imageUrl: slot.imageUrl,
+                }))}
+              refreshKey={gridListVersion}
+              disabled={isGenerating}
             />
           )}
         </div>

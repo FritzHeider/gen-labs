@@ -247,3 +247,45 @@ export function isTransitionStale(
   return (render.sourceStartImageUrl ?? null) !== (startImageUrl ?? null) ||
     (render.sourceEndImageUrl ?? null) !== (endImageUrl ?? null);
 }
+
+export const MIN_SEQUENCE_FRAMES = 2;
+export const MAX_SEQUENCE_FRAMES = 16;
+export const MAX_FOLEY_PROMPT_CHARS = 500;
+
+export interface SequenceKeyInput {
+  frameImageUrls: string[];
+  durationPerClip: number;
+  preset: MotionPresetKey;
+  motionCurve?: MotionCurve | null;
+  notes?: string | null;
+  generateFoleyAudio: boolean;
+  foleyPrompt?: string | null;
+}
+
+/** Identifies one sequence stitch request: two requests with the same key ask for the same sequence. */
+export function sequenceRequestKey(input: SequenceKeyInput): string {
+  return sha256Hex(
+    JSON.stringify([
+      input.frameImageUrls,
+      input.durationPerClip,
+      input.preset,
+      input.motionCurve ?? "",
+      (input.notes ?? "").trim(),
+      input.generateFoleyAudio,
+      input.generateFoleyAudio ? (input.foleyPrompt ?? "").trim() : "",
+    ])
+  ).slice(0, 32);
+}
+
+/** True when any frame in a stitched sequence changed picture or was removed since rendering. */
+export function isSequenceStale(
+  render: { sourceFrameImageUrls?: string[] | null },
+  currentFrameImageUrls: Array<string | null | undefined>
+): boolean {
+  const source = render.sourceFrameImageUrls;
+  if (!Array.isArray(source) || source.length !== currentFrameImageUrls.length) return true;
+  for (let i = 0; i < source.length; i++) {
+    if ((source[i] ?? null) !== (currentFrameImageUrls[i] ?? null)) return true;
+  }
+  return false;
+}

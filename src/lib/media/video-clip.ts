@@ -3,6 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+import ffmpeg from "fluent-ffmpeg";
+
+ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
 /** Frame rate of every clip the app stores. */
 export const CLIP_FPS = 24;
@@ -229,5 +232,170 @@ export function extractFrame(bytes: Buffer, which: "first" | "last"): Promise<Bu
     } catch {
       throw new VideoClipError(`the ${which} frame could not be read (ffmpeg wrote no picture)`);
     }
+  });
+}
+
+export interface StitchedSequence {
+  bytes: Buffer;
+  width: number;
+  height: number;
+  fps: number;
+  durationSeconds: number;
+  frames: number;
+  hasAudio: boolean;
+}
+
+/**
+ * Concatenates multiple video clips into one unified H.264 `yuv420p` 24 fps MP4 via `fluent-ffmpeg`,
+ * normalizing mixed input dimensions to the first clip's even `(width, height)`, and optionally
+ * muxing an ambient Foley/SFX audio track trimmed/padded to the exact sequence duration.
+ */
+export async function stitchSequenceClips(
+  clips: Buffer[],
+  options?: { foleyAudioBytes?: Buffer }
+): Promise<StitchedSequence> {
+  if (!Array.isArray(clips) || clips.length === 0) {
+    throw new VideoClipError("at least one clip is required to stitch a sequence");
+  }
+  for (let i = 0; i < clips.length; i++) {
+    if (!Buffer.isBuffer(clips[i]) || clips[i].byteLength === 0) {
+      throw new VideoClipError(`clip ${i + 1} is empty`);
+    }
+  }
+  if (options?.foleyAudioBytes !== undefined && options.foleyAudioBytes.byteLength === 0) {
+    throw new VideoClipError("the Foley audio file is empty");
+  }
+
+  return withTempDir(async (dir) => {
+    const clipPaths: string[] = [];
+    const probes: VideoProbe[] = [];
+
+    for (let i = 0; i < clips.length; i++) {
+      const clipPath = path.join(dir, `clip_${i}.mp4`);
+      await writeFile(clipPath, clips[i]);
+      const probe = await probeFile(clipPath);
+      clipPaths.push(clipPath);
+      probes.push(probe);
+    }
+
+    let audioPath: string | null = null;
+    if (options?.foleyAudioBytes) {
+      const candidatePath = path.join(dir, "foley.bin");
+      await writeFile(candidatePath, options.foleyAudioBytes);
+      const audioProbe = await runFfmpeg(["-i", candidatePath, "-map", "0:a:0", "-f", "null", "-"]);
+      const inputPart = audioProbe.log.split(/^Output #0/m)[0];
+      const hasAudioStream = /^\s*Stream #0:\d+.*: Audio: /m.test(inputPart);
+      if (!hasAudioStream || !audioProbe.ok) {
+        throw new VideoClipError(
+          `the Foley audio stream could not be decoded (${lastLine(audioProbe.log)})`
+        );
+      }
+      audioPath = candidatePath;
+    }
+
+    const targetWidth = Math.max(2, Math.floor(probes[0].width / 2) * 2);
+    const targetHeight = Math.max(2, Math.floor(probes[0].height / 2) * 2);
+    const totalDuration = Math.max(
+      MIN_SOURCE_CLIP_SECONDS,
+      Math.round(probes.reduce((sum, p) => sum + p.durationSeconds, 0) * 1000) / 1000
+    );
+    const durationStr = totalDuration.toFixed(3);
+
+    const filterParts: string[] = [];
+    const videoLabels: string[] = [];
+    for (let i = 0; i < clipPaths.length; i++) {
+      const label = `v${i}`;
+      filterParts.push(
+        `[${i}:v]scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease,` +
+          `pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${CLIP_FPS},format=yuv420p[${label}]`
+      );
+      videoLabels.push(`[${label}]`);
+    }
+    filterParts.push(`${videoLabels.join("")}concat=n=${clipPaths.length}:v=1:a=0[vout]`);
+
+    if (audioPath) {
+      const audioIdx = clipPaths.length;
+      filterParts.push(
+        `[${audioIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,` +
+          `apad=whole_dur=${durationStr},atrim=0:${durationStr},asetpts=PTS-STARTPTS[aout]`
+      );
+    }
+
+    const outputPath = path.join(dir, "sequence.mp4");
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const command = ffmpeg();
+      for (const clipPath of clipPaths) {
+        command.input(clipPath);
+      }
+      if (audioPath) {
+        command.input(audioPath);
+      }
+
+      const outputOptions = [
+        "-map",
+        "[vout]",
+        ...(audioPath
+          ? ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
+          : ["-an"]),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-r",
+        String(CLIP_FPS),
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+      ];
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          command.kill("SIGKILL");
+        } catch {
+          // Ignore kill errors after timeout
+        }
+        reject(new VideoClipError(`ffmpeg did not finish within ${FFMPEG_TIMEOUT_MS / 1000} s`));
+      }, FFMPEG_TIMEOUT_MS);
+
+      command
+        .complexFilter(filterParts)
+        .outputOptions(outputOptions)
+        .output(outputPath)
+        .on("end", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        })
+        .on("error", (err, _stdout, stderr) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const detail = stderr ? lastLine(stderr) : err.message;
+          reject(new VideoClipError(`the sequence could not be stitched (${detail})`));
+        })
+        .run();
+    });
+
+    const result = await probeFile(outputPath);
+    if (audioPath && !result.hasAudio) {
+      throw new VideoClipError("the stitched sequence lost its Foley audio stream");
+    }
+
+    return {
+      bytes: await readFile(outputPath),
+      width: result.width,
+      height: result.height,
+      fps: CLIP_FPS,
+      durationSeconds: result.durationSeconds,
+      frames: result.frames,
+      hasAudio: result.hasAudio,
+    };
   });
 }

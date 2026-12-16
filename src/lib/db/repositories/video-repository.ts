@@ -113,3 +113,93 @@ export async function deleteVideoTransition(id: string) {
     where: { id },
   });
 }
+
+export interface CreateVideoSequenceInput {
+  projectId: string;
+  frameIds: string[];
+  transitionIds?: string[];
+  durationPerClip?: number;
+  totalDuration: number;
+  pacingStyle?: string;
+  generateFoleyAudio?: boolean;
+  foleyPrompt?: string | null;
+  videoUrl?: string;
+  status?: string;
+  renderJson?: string | Record<string, unknown>;
+}
+
+export async function createVideoSequence(data: CreateVideoSequenceInput) {
+  return prisma.videoSequence.create({
+    data: {
+      projectId: data.projectId,
+      frameIdsJson: JSON.stringify(data.frameIds),
+      transitionIdsJson: JSON.stringify(data.transitionIds ?? []),
+      durationPerClip: data.durationPerClip ?? 5,
+      totalDuration: data.totalDuration,
+      pacingStyle: data.pacingStyle ?? "smooth_cinematic",
+      generateFoleyAudio: data.generateFoleyAudio ?? false,
+      foleyPrompt: data.foleyPrompt ?? null,
+      videoUrl: data.videoUrl ?? "",
+      status: data.status ?? "generating",
+      renderJson:
+        typeof data.renderJson === "string" ? data.renderJson : JSON.stringify(data.renderJson ?? {}),
+    },
+    include: {
+      project: true,
+    },
+  });
+}
+
+export async function getVideoSequenceById(id: string) {
+  return prisma.videoSequence.findUnique({
+    where: { id },
+    include: {
+      project: true,
+    },
+  });
+}
+
+export async function getVideoSequencesByProject(projectId: string) {
+  return prisma.videoSequence.findMany({
+    where: { projectId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+  });
+}
+
+export interface UpdateVideoSequenceInput {
+  transitionIds?: string[] | string;
+  foleyPrompt?: string | null;
+  videoUrl?: string;
+  status?: string;
+  renderJson?: string | Record<string, unknown>;
+}
+
+export async function updateVideoSequence(id: string, data: UpdateVideoSequenceInput) {
+  return prisma.videoSequence.update({
+    where: { id },
+    data: {
+      ...(data.transitionIds !== undefined
+        ? {
+            transitionIdsJson: Array.isArray(data.transitionIds)
+              ? JSON.stringify(data.transitionIds)
+              : data.transitionIds,
+          }
+        : {}),
+      ...(data.foleyPrompt !== undefined ? { foleyPrompt: data.foleyPrompt } : {}),
+      ...(data.videoUrl !== undefined ? { videoUrl: data.videoUrl } : {}),
+      ...(data.status !== undefined ? { status: data.status } : {}),
+      ...(data.renderJson !== undefined
+        ? {
+            renderJson:
+              typeof data.renderJson === "string" ? data.renderJson : JSON.stringify(data.renderJson),
+          }
+        : {}),
+    },
+  });
+}
+
+export async function deleteVideoSequence(id: string) {
+  return prisma.videoSequence.delete({
+    where: { id },
+  });
+}

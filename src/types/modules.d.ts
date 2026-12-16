@@ -45,6 +45,9 @@ declare module "lucide-react" {
   export const Pin: LucideIcon;
   export const FolderOpen: LucideIcon;
   export const CornerLeftUp: LucideIcon;
+  export const ArrowRight: LucideIcon;
+  export const Volume2: LucideIcon;
+  export const VolumeX: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

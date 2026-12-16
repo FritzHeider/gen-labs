@@ -35,3 +35,16 @@ Start → End keyframe transitions (task 6.1). Routes: `POST /api/videos/transit
   60 s it is reported, and stored, as `failed` ("interrupted"). Several server instances would need
   a shared queue.
 - `DELETE` answers 409 while generating.
+
+# Multi-Clip Sequences
+
+Ordered keyframe sequence stitcher with optional AI ambient Foley (task 6.2). Routes:
+`POST /api/videos/sequence`, `GET /api/videos/sequence?projectId=`, `GET` / `DELETE /api/videos/sequence/{id}`.
+
+## Flow (`sequence-service.ts`)
+
+1. `POST` body: `{ projectId, frameIds (2..16, consecutive frames must differ), durationPerClip?: 3 | 5, pacingStyle?, motionCurve?, notes?, generateFoleyAudio?, foleyPrompt?, force? }`.
+2. Consecutive frame pairs `(frameIds[0]→frameIds[1], ...)` are resolved via `createTransition` (reusing existing completed transitions when matching, and deduplicating repeated pairs within the same sequence).
+3. Normalized 24 fps MP4 clips are concatenated via `stitchSequenceClips` (`fluent-ffmpeg` + `@ffmpeg-installer/ffmpeg`), normalizing mixed resolutions.
+4. When `generateFoleyAudio === true`, `aiRegistry.generateFoley` produces an ambient audio track (using the caller's `foleyPrompt` or a synthesized chronological prompt with `[startS-endS]` cues), which is muxed into the final MP4 (`apad=whole_dur=...`, `atrim`, AAC 192k stereo). Any Foley or muxing failure fails the sequence cleanly instead of dropping audio.
+5. Stored under `sequences/{id}/sequence.mp4` and `sequences/{id}/poster.jpg`. `stale: true` when any source frame's picture changes or is removed. `DELETE` removes the sequence files without deleting underlying `VideoTransition` clips (`409` while generating).
