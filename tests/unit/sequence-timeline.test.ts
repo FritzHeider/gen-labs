@@ -5,6 +5,7 @@ import {
   collapseAdjacentSequenceDuplicates,
   formatSequenceFoleySummary,
   moveSequenceQueueItem,
+  sequenceRerenderFoleyPrompt,
 } from "@/lib/videos/sequence-timeline";
 
 const TILE_1: SequenceTimelineTile = {
@@ -125,5 +126,16 @@ describe("sequence-timeline helpers", () => {
     expect(formatSequenceFoleySummary(true, "  Low reactor hum and distant wind  ", 2, 10)).toBe(
       "A1 AI Foley (10s): Low reactor hum and distant wind"
     );
+  });
+
+  it("re-renders with the creator's Foley prompt only, never the synthesized cues", () => {
+    expect(
+      sequenceRerenderFoleyPrompt({ generateFoleyAudio: true, foleyPromptOverride: "  Low reactor hum  " })
+    ).toBe("Low reactor hum");
+    expect(sequenceRerenderFoleyPrompt({ generateFoleyAudio: true, foleyPromptOverride: null })).toBe("");
+    expect(sequenceRerenderFoleyPrompt({ generateFoleyAudio: true })).toBe("");
+    expect(
+      sequenceRerenderFoleyPrompt({ generateFoleyAudio: false, foleyPromptOverride: "Low reactor hum" })
+    ).toBe("");
   });
 });
