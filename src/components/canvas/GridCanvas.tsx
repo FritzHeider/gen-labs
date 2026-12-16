@@ -27,7 +27,8 @@ import {
   Undo2,
 } from "lucide-react";
 import { useGridHistoryStore } from "@/stores/grid-history-store";
-import MaskBrushPanel, { InpaintRequest } from "@/components/inpaint/MaskBrushPanel";
+import { type InpaintRequest } from "@/lib/grids/inpaint-mask";
+import InpaintModal from "@/components/inpaint/InpaintModal";
 import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 import UpscalePanel from "./UpscalePanel";
@@ -627,6 +628,15 @@ export default function GridCanvas({
       }
       return;
     }
+    // M on a focused tile opens the Brush-Mask Inpainting & Cutout/Depth Modal
+    if (event.key.toLowerCase() === "m" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id && slot.imageUrl) {
+        event.preventDefault();
+        togglePanel("inpaint", slot.id);
+      }
+      return;
+    }
     // B on a focused tile opens "Expand from This Frame"
     if (event.key.toLowerCase() === "b" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
@@ -845,7 +855,7 @@ export default function GridCanvas({
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. Hover or focus a
           tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, 3D stage (C), inpaint
-          brush, branch (B), upscale (U), animate (V), or pin-comments.
+          brush &amp; depth/cutout (M), branch (B), upscale (U), animate (V), or pin-comments.
         </p>
       )}
 
@@ -1159,7 +1169,7 @@ export default function GridCanvas({
                         type="button"
                         aria-label={`Inpaint brush for slot ${slot.frameIndex}`}
                         aria-expanded={inpaintOpen}
-                        title="Inpaint brush: repaint a masked region of this tile"
+                        title="Inpaint brush &amp; depth/cutout (M)"
                         data-testid={`grid-inpaint-${slot.frameIndex}`}
                         onClick={() => togglePanel("inpaint", slot.id ?? null)}
                         className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
@@ -1321,20 +1331,7 @@ export default function GridCanvas({
         />
       )}
 
-      {editable && inpaintSlot && (
-        <MaskBrushPanel
-          key={`${inpaintSlot.id}:${inpaintSlot.imageUrl}`}
-          tile={inpaintSlot}
-          busy={inpaintBusy}
-          enabled={canEdit || inpaintBusy}
-          error={inpaintError}
-          onApply={(request) => applyInpaint(inpaintSlot, request)}
-          onClose={() => {
-            setInpaintFrameId(null);
-            setInpaintError(null);
-          }}
-        />
-      )}
+      {/* InpaintModal is rendered at the modal layer below */}
 
       {editable && branchSlot && (
         <BranchPanel
@@ -1466,6 +1463,23 @@ export default function GridCanvas({
         onClose={() => {
           setSpatialFrameId(null);
           setRigError(null);
+        }}
+      />
+      <InpaintModal
+        open={Boolean(editable && inpaintSlot)}
+        gridId={gridId}
+        slots={slots}
+        initialFrameIndex={inpaintSlot?.frameIndex ?? 1}
+        busy={inpaintBusy}
+        enabled={canEdit || inpaintBusy}
+        error={inpaintError}
+        onApply={(targetSlot, request) => applyInpaint(targetSlot, request)}
+        onDerivedUpdated={() => {
+          if (gridId) void loadUpscales(gridId);
+        }}
+        onClose={() => {
+          setInpaintFrameId(null);
+          setInpaintError(null);
         }}
       />
     </div>

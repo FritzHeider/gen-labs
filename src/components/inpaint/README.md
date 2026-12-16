@@ -1,21 +1,19 @@
 # Inpaint Components
 
+## InpaintModal (Task 9.4)
+
+Opened from the brush button (`grid-inpaint-{n}`), pressing `M` on a focused tile, or clicking `inspector-open-inpaint` in `TileInspectorPanel`.
+
+- **Left Pane — HTML5 Brush-Mask Canvas:**
+  - Paint / Erase / Invert Mask / Clear over a 1:1 pixel-aligned canvas matching the tile's natural resolution, with a live proportional circular brush cursor preview (`inpaint-brush-cursor`).
+  - Adjustable brush size (`4–200px`, slider + quick presets), edge softness (`maskBlurPx`, `0–64px`), optional numeric seed (`0–2147483647`), edit prompt, and coverage readout (`inpaint-coverage`).
+  - Mask inversion (`invertMaskRgba` in `src/lib/grids/inpaint-mask.ts`) swaps masked (`alpha >= 128`) and unmasked (`alpha < 128`) pixels into opaque white `#ffffff` or transparent `[0, 0, 0, 0]`, keeping `readMaskWeights` parity across partial and 100%-white masks.
+  - Submits `{ maskDataUrl, editPrompt, maskBlurPx, seed?, expectedFrameId }` to `POST /api/grids/{gridId}/frames/{frameIndex}/inpaint` via `GridCanvas.applyInpaint`, preserving Undo/Redo (`Cmd/Ctrl+Z`) and A/B wipe history.
+- **Right Pane — Cutout & 2.5D Depth Inspector:**
+  - Loads and extracts 16-bit grayscale depth maps & BRIA-RMBG RGBA transparent cutouts via `GET`/`POST /api/frames/{frameId}/depth-and-cutout`, updating `GridCanvas` derived badges (`D`, `C`, `D+C`) on completion.
+  - **2.5D Depth-Parallax Preview (`inpaint-parallax-stage`):** Inverse-mapped bilinear pixel displacement (`displaceRgbaByDepth`) driven by pointer tilt, intensity slider (`0–32px`), reset button, and `requestAnimationFrame` Auto-Orbit toggle, plus raw 16-bit depth map preview & download.
+  - **1-Click Cutout Download (`inpaint-cutout-oneclick`):** Checkerboard preview (`inpaint-cutout-preview`) and 1-click extract-and-download flow for the transparent PNG cutout.
+
 ## MaskBrushPanel
 
-Opened from the brush button on a tile of a completed grid (`GridCanvas`); opening it closes the
-camera rig panel and the other way round. It shows the tile with a canvas over it whose backing size
-is the tile's own pixel size, so a stroke covers exactly the tile pixels the server will let change.
-
-- Paint / Erase with mouse, touch or pen; brush size 4–200 px (tile pixels); Clear.
-- Edge softness (`maskBlurPx`, 0–64) softens only the mask the image model sees.
-- "Apply Inpaint" is enabled once something is painted and the prompt is not empty.
-- The mask is exported with `canvas.toDataURL("image/png")`: opaque white where painted, transparent elsewhere.
-  The stroke colour (`mask-stroke.ts`) is white on purpose: a mask painted over the whole tile has no
-  transparent pixel, and the API then reads it by luminance (white = edit). The translucent look and the
-  rose outline come from the canvas CSS only.
-
-`GridCanvas` sends `{ maskDataUrl, editPrompt, maskBlurPx, expectedFrameId }` to
-`POST /api/grids/{gridId}/frames/{frameIndex}/inpaint` and applies the answer like a reorder
-(`onLayoutChange` + `recordAction`), so Undo / Redo, the history list and the Before / After toggle
-cover it. An API error is shown inside the panel and the strokes and prompt stay. After a successful
-edit the panel starts again on the new picture with an empty mask.
+Legacy inline brush panel retained for reference/compatibility; `GridCanvas` renders `InpaintModal`.

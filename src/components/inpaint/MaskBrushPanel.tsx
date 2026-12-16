@@ -3,12 +3,21 @@
 
 import React, { useCallback, useRef, useState } from "react";
 import { AlertCircle, Brush, Eraser, Loader2, Trash2, X } from "lucide-react";
+import {
+  INPAINT_BLUR_MAX_PX,
+  INPAINT_BRUSH_MAX_PX,
+  INPAINT_BRUSH_MIN_PX,
+  INPAINT_PROMPT_MAX_CHARS,
+  type InpaintRequest,
+  countMaskedRgbaPixels,
+} from "@/lib/grids/inpaint-mask";
 import { MASK_STROKE_STYLE } from "./mask-stroke";
 
-export const BRUSH_MIN_PX = 4;
-export const BRUSH_MAX_PX = 200;
-export const MASK_BLUR_MAX_PX = 64;
-export const EDIT_PROMPT_MAX_CHARS = 1000;
+export const BRUSH_MIN_PX = INPAINT_BRUSH_MIN_PX;
+export const BRUSH_MAX_PX = INPAINT_BRUSH_MAX_PX;
+export const MASK_BLUR_MAX_PX = INPAINT_BLUR_MAX_PX;
+export const EDIT_PROMPT_MAX_CHARS = INPAINT_PROMPT_MAX_CHARS;
+export type { InpaintRequest };
 
 /**
  * How the white, opaque mask strokes are shown over the tile: translucent, with a rose outline so the
@@ -21,13 +30,7 @@ const MASK_CANVAS_STYLE: React.CSSProperties = {
   filter: "drop-shadow(0 0 1px rgb(225, 29, 72)) drop-shadow(0 0 2px rgb(225, 29, 72))",
 };
 
-/** Body of `POST /api/grids/{gridId}/frames/{frameIndex}/inpaint` as the panel fills it. */
-export interface InpaintRequest {
-  /** PNG at the tile's pixel size: opaque white where the user painted, transparent elsewhere. */
-  maskDataUrl: string;
-  editPrompt: string;
-  maskBlurPx: number;
-}
+// InpaintRequest type is re-exported from @/lib/grids/inpaint-mask above
 
 export interface MaskBrushTile {
   frameIndex: number;
@@ -90,11 +93,7 @@ export default function MaskBrushPanel({ tile, busy, enabled, error, onApply, on
       return;
     }
     const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-    let count = 0;
-    for (let i = 3; i < data.length; i += 4) {
-      if (data[i] >= 128) count += 1;
-    }
-    setPaintedPixels(count);
+    setPaintedPixels(countMaskedRgbaPixels(data));
   }, []);
 
   /** Pointer position in mask (tile) pixels. */
