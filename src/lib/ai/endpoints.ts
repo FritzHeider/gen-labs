@@ -1,8 +1,13 @@
 import { AIProviderEndpointError } from "./errors";
 
-export type AIEndpointProvider = "openai" | "anthropic" | "fal" | "fal_queue" | "replicate";
+export type AIEndpointProvider = "gemini" | "openai" | "anthropic" | "fal" | "fal_queue" | "replicate";
 
 const ENDPOINTS: Record<AIEndpointProvider, { variable: string; defaultUrl: string }> = {
+  // Google's OpenAI-compatible endpoint
+  gemini: {
+    variable: "GEMINI_BASE_URL",
+    defaultUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
   openai: { variable: "OPENAI_BASE_URL", defaultUrl: "https://api.openai.com/v1" },
   anthropic: { variable: "ANTHROPIC_BASE_URL", defaultUrl: "https://api.anthropic.com/v1" },
   fal: { variable: "FAL_BASE_URL", defaultUrl: "https://fal.run" },

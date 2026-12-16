@@ -33,15 +33,15 @@ inside `withProviderDeadline` and pass the signal to `fetch`.
 
 ## LLM request deadline
 
-Each provider attempt of the LLM client (`llm-client.ts`: OpenAI, then Anthropic, or the reverse
-when Anthropic is preferred) runs under its own deadline, covering the request, the body read, JSON
+Each provider attempt of the LLM client (`llm-client.ts`: Gemini, OpenAI, Anthropic, with a
+preferred provider moved to the front and providers without a key skipped) runs under its own deadline, covering the request, the body read, JSON
 parsing and the schema check. The timer / abort / race code is `withDeadline` in `deadline.ts`, the
 same helper `withProviderDeadline` uses. Variable: `LLM_TIMEOUT_MS`, default 90 000 ms, read at
 call time; a value that is not a positive integer is ignored. On a timeout the fetch is aborted and
 the attempt fails with `LlmRequestTimeoutError` (`request timed out after N ms`), an ordinary
-provider failure: the other provider is tried, and when every configured provider failed the client
-throws `LlmProvidersFailedError`, which the routes answer with 502. Worst case with both providers
-hung: the sum of both deadlines (180 s with the default), which can exceed a hosting platform's
+provider failure: the next provider is tried, and when every configured provider failed the client
+throws `LlmProvidersFailedError`, which the routes answer with 502. Worst case with every provider
+hung: the sum of their deadlines (270 s with three keys and the default), which can exceed a hosting platform's
 request limit; lower `LLM_TIMEOUT_MS` there. The 90 s default is an estimate, not measured against
 the real providers. The LLM path has no circuit breaker: every call tries the primary first.
 
@@ -50,7 +50,7 @@ measured per attempt, from before the request to after the body is read and vali
 or to the moment the attempt failed (HTTP error, network error, rejected content, timeout).
 `estimatedUsd` of a failed row is 0, except when the provider answered 2xx with a usage block and
 the content was then rejected (empty, not JSON, schema mismatch): that call was billed, so its cost
-is recorded. Prices are the gpt-4o / claude-3-5-sonnet list prices whatever model is configured,
+is recorded. Prices are the gemini-4-hydrogen / gpt-4o / claude-3-5-sonnet list prices whatever model is configured,
 and a success row without a usage block assumes 1000 / 400 tokens (`fix:llm-openai-reasoning-params`).
 
 ## Seeds and repeatable tiles

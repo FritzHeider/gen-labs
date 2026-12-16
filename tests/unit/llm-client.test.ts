@@ -127,6 +127,62 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
     });
   });
 
+  describe("Gemini primary", () => {
+    const mockDna = StyleDnaSchema.parse(STYLE_DNA_FIXTURE);
+    const request = {
+      systemPrompt: "System instruction",
+      userPrompt: "Analyze this image",
+      imageUrl: "https://example.com/ref.png",
+      schema: StyleDnaSchema,
+    };
+    const answer = (usage: Record<string, number>) =>
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(mockDna) } }], usage }));
+
+    it("is called first when its key is set, with room for thinking tokens", async () => {
+      process.env.GEMINI_API_KEY = "test-gemini-key";
+      const fetchFn = vi.fn(async (_url: unknown, _init?: RequestInit) =>
+        answer({ prompt_tokens: 1000, completion_tokens: 400, total_tokens: 2000 })
+      );
+
+      const result = await generateStructuredCompletion({ ...request, fetchFn: fetchFn as typeof fetch });
+
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchFn.mock.calls[0];
+      expect(url).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-gemini-key");
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        model: "gemini-4-hydrogen",
+        max_tokens: 16384,
+        reasoning_effort: "low",
+        response_format: { type: "json_object" },
+      });
+      expect(result.provider).toBe("gemini");
+      // 1000 input + 1000 output (400 visible + 600 thinking)
+      expect(result.estimatedUsd).toBeCloseTo(0.009, 6);
+    });
+
+    it("fails over to OpenAI, and yields to an explicitly preferred provider", async () => {
+      process.env.GEMINI_API_KEY = "test-gemini-key";
+      process.env.OPENAI_API_KEY = "sk-test-openai-key";
+      const hosts: string[] = [];
+      const fetchFn = (async (url: unknown) => {
+        hosts.push(String(url).includes("googleapis.com") ? "gemini" : "other");
+        return hosts.at(-1) === "gemini"
+          ? new Response("overloaded", { status: 503 })
+          : answer({ prompt_tokens: 1000, completion_tokens: 400 });
+      }) as typeof fetch;
+
+      const failedOver = await generateStructuredCompletion({ ...request, fetchFn });
+      expect(failedOver.provider).toBe("openai");
+      expect(hosts).toEqual(["gemini", "other"]);
+
+      hosts.length = 0;
+      const preferred = await generateStructuredCompletion({ ...request, fetchFn, preferredProvider: "openai" });
+      expect(preferred.provider).toBe("openai");
+      expect(hosts).toEqual(["other"]);
+    });
+  });
+
   describe("OpenAI Primary Execution with Multimodal Payload", () => {
     it("calls OpenAI chat completion with multimodal imageUrl and parses structured output", async () => {
       process.env.OPENAI_API_KEY = "sk-test-openai-key";
@@ -261,8 +317,8 @@ describe("Task 2.2: Multimodal LLM Client & Seed/Style Extraction", () => {
       );
       await expect(attempt).rejects.toBeInstanceOf(AIProviderNotConfiguredError);
       await expect(attempt).rejects.toMatchObject({
-        message: "No LLM provider is configured: set OPENAI_API_KEY or ANTHROPIC_API_KEY",
-        missing: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        message: "No LLM provider is configured: set GEMINI_API_KEY or OPENAI_API_KEY or ANTHROPIC_API_KEY",
+        missing: ["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
       });
       expect(fetchFn).not.toHaveBeenCalled();
       expect(await prisma.providerUsageLog.count({ where: { projectId: project.id } })).toBe(0);

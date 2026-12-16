@@ -3,6 +3,9 @@ import { resetCircuitBreaker } from "@/lib/ai/providers/registry";
 import { ProviderStub, startProviderStub } from "./provider-stub-server";
 
 const PROVIDER_VARIABLES = [
+  "GEMINI_API_KEY",
+  "GEMINI_BASE_URL",
+  "GEMINI_MODEL",
   "OPENAI_API_KEY",
   "OPENAI_BASE_URL",
   "OPENAI_MODEL",

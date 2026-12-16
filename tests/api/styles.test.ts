@@ -149,7 +149,7 @@ describe("API Route: POST /api/styles/extract-dna", () => {
     const response = await POST(dnaRequest({ imageUrl: "https://example.com/test.jpg" }));
     expect(response.status).toBe(503);
     expect((await response.json()).error).toBe(
-      "No LLM provider is configured: set OPENAI_API_KEY or ANTHROPIC_API_KEY"
+      "No LLM provider is configured: set GEMINI_API_KEY or OPENAI_API_KEY or ANTHROPIC_API_KEY"
     );
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(await prisma.providerUsageLog.count()).toBe(usageBefore);

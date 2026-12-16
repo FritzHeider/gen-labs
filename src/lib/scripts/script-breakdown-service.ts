@@ -138,7 +138,7 @@ export type ParseScriptToGridsResult =
   | ScriptBreakdownGeneratedResult;
 
 export interface ParseScriptOptions {
-  preferredProvider?: "openai" | "anthropic";
+  preferredProvider?: LlmProvider;
   fetchFn?: typeof fetch;
   model?: string;
   loadOptions?: AssetLoadOptions;

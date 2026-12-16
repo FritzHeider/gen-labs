@@ -13,11 +13,12 @@ import { getLlmTimeoutMs, withDeadline } from "./deadline";
 import {
   AIProviderEndpointError,
   AIProviderNotConfiguredError,
+  LlmProvider,
   LlmProvidersFailedError,
   LlmRequestTimeoutError,
 } from "./errors";
 
-export type LlmProvider = "openai" | "anthropic";
+export type { LlmProvider };
 
 export interface StructuredCompletionOptions<T> {
   systemPrompt: string;
@@ -25,7 +26,7 @@ export interface StructuredCompletionOptions<T> {
   imageUrl?: string;
   schema: z.ZodType<T, z.ZodTypeDef, unknown>;
   schemaName?: string;
-  preferredProvider?: "openai" | "anthropic";
+  preferredProvider?: LlmProvider;
   projectId?: string | null;
   gridId?: string | null;
   operation?: string;
@@ -142,6 +143,93 @@ function estimateAnthropicCost(usage?: { input_tokens?: number; output_tokens?: 
 }
 
 /**
+ * Calculates estimated USD cost for Gemini completions.
+ * Default gemini-4-hydrogen pricing: $1.50 / 1M prompt tokens, $7.50 / 1M output tokens. Thinking
+ * tokens are billed as output but are missing from `completion_tokens`, so output is taken as
+ * `total_tokens - prompt_tokens` when the total is reported.
+ */
+function estimateGeminiCost(
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null
+): number {
+  const promptTokens = usage?.prompt_tokens ?? 1000;
+  const completionTokens = usage?.completion_tokens ?? 400;
+  const outputTokens = Math.max(completionTokens, (usage?.total_tokens ?? 0) - promptTokens);
+  const cost = promptTokens * 0.0000015 + outputTokens * 0.0000075;
+  return Number(cost.toFixed(6));
+}
+
+/** Multimodal user message in the chat-completions format shared by OpenAI and Gemini. */
+function buildChatUserContent(options: {
+  userPrompt: string;
+  imageUrl?: string;
+}): Array<{ type: string; text?: string; image_url?: { url: string } }> {
+  const content: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
+    { type: "text", text: options.userPrompt },
+  ];
+  if (options.imageUrl) {
+    content.push({ type: "image_url", image_url: { url: options.imageUrl } });
+  }
+  return content;
+}
+
+/**
+ * Executes a Gemini multimodal structured completion through Google's OpenAI-compatible endpoint.
+ * Thinking tokens count against `max_tokens`, so the default limit is higher than OpenAI's and the
+ * reasoning effort is low; with 4096 tokens a nine-frame plan can be cut off mid-JSON.
+ */
+async function callGemini<T>(
+  options: StructuredCompletionOptions<T>,
+  apiKey: string,
+  fetcher: typeof fetch,
+  signal: AbortSignal
+): Promise<ProviderAttemptResult<T>> {
+  const model = options.model || process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+
+  const payload = {
+    model,
+    messages: [
+      { role: "system", content: options.systemPrompt },
+      { role: "user", content: buildChatUserContent(options) },
+    ],
+    response_format: { type: "json_object" },
+    reasoning_effort: "low",
+    temperature: options.temperature ?? 0.2,
+    max_tokens: options.maxTokens ?? 16384,
+  };
+
+  const response = await fetcher(`${getProviderBaseUrl("gemini")}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.text();
+    throw new Error(`Gemini HTTP ${response.status}: ${errorBody}`);
+  }
+
+  const responseJson = await response.json();
+  const { data, rawJson } = parseStructuredContent(
+    "Gemini",
+    responseJson?.choices?.[0]?.message?.content,
+    options.schema,
+    responseJson?.usage ? estimateGeminiCost(responseJson.usage) : 0
+  );
+
+  return {
+    data,
+    rawJson,
+    provider: "gemini",
+    model,
+    estimatedUsd: estimateGeminiCost(responseJson?.usage),
+  };
+}
+
+/**
  * Executes an OpenAI multimodal structured chat completion.
  */
 async function callOpenAi<T>(
@@ -152,22 +240,11 @@ async function callOpenAi<T>(
 ): Promise<ProviderAttemptResult<T>> {
   const model = options.model || process.env.OPENAI_MODEL || "gpt-4o";
 
-  const userContent: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
-    { type: "text", text: options.userPrompt },
-  ];
-
-  if (options.imageUrl) {
-    userContent.push({
-      type: "image_url",
-      image_url: { url: options.imageUrl },
-    });
-  }
-
   const payload = {
     model,
     messages: [
       { role: "system", content: options.systemPrompt },
-      { role: "user", content: userContent },
+      { role: "user", content: buildChatUserContent(options) },
     ],
     response_format: { type: "json_object" },
     temperature: options.temperature ?? 0.2,
@@ -314,11 +391,30 @@ function callWithLlmDeadline<T>(
   return withDeadline(timeoutMs, () => new LlmRequestTimeoutError(provider, operation, timeoutMs), run);
 }
 
-const LLM_KEY_VARIABLES = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+/** Default provider order; a preferred provider moves to the front. */
+const LLM_PROVIDER_ORDER: LlmProvider[] = ["gemini", "openai", "anthropic"];
+
+const LLM_PROVIDER_LABELS: Record<LlmProvider, string> = {
+  gemini: "Gemini",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+};
+
+const LLM_CALLS = { gemini: callGemini, openai: callOpenAi, anthropic: callAnthropic };
+
+const LLM_KEY_VARIABLES = ["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+
+function getLlmApiKeys(): Record<LlmProvider, string | undefined> {
+  return {
+    gemini: process.env.GEMINI_API_KEY,
+    openai: process.env.OPENAI_API_KEY,
+    anthropic: process.env.ANTHROPIC_API_KEY,
+  };
+}
 
 /** True when at least one LLM provider has its API key set. */
 export function isLlmConfigured(): boolean {
-  return Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY);
+  return Object.values(getLlmApiKeys()).some(Boolean);
 }
 
 /** Throws `AIProviderNotConfiguredError` when no LLM provider has its API key set. */
@@ -330,7 +426,8 @@ export function assertLlmConfigured(): void {
 
 /**
  * Universal Structured Completion with Automatic Failover:
- * Primary: OpenAI (`gpt-4o`) -> Fallback: Anthropic (`claude-3-5-sonnet-20241022`)
+ * Gemini (`gemini-4-hydrogen`) -> OpenAI (`gpt-4o`) -> Anthropic (`claude-3-5-sonnet-20241022`),
+ * skipping providers whose API key is not set.
  * Each provider attempt runs under its own deadline (`LLM_TIMEOUT_MS`); a timeout fails over like
  * any other provider error. Logs telemetry and handles multimodal base64 / URL payloads.
  */
@@ -339,21 +436,19 @@ export async function generateStructuredCompletion<T>(
 ): Promise<StructuredCompletionResult<T>> {
   const fetcher = options.fetchFn || fetch;
   const operation = options.operation || "structured_llm";
-  const openAiKey = process.env.OPENAI_API_KEY;
-  const anthropicKey = process.env.ANTHROPIC_API_KEY;
+  const apiKeys = getLlmApiKeys();
+  assertLlmConfigured();
 
-  if (!openAiKey && !anthropicKey) {
-    throw new AIProviderNotConfiguredError("LLM", LLM_KEY_VARIABLES);
-  }
-
-  const providerOrder: Array<"openai" | "anthropic"> =
-    options.preferredProvider === "anthropic" ? ["anthropic", "openai"] : ["openai", "anthropic"];
+  const preferred = options.preferredProvider;
+  const providerOrder: LlmProvider[] = preferred
+    ? [preferred, ...LLM_PROVIDER_ORDER.filter((provider) => provider !== preferred)]
+    : LLM_PROVIDER_ORDER;
 
   const errors: string[] = [];
   const usageLogIds: string[] = [];
 
   for (const provider of providerOrder) {
-    const apiKey = provider === "openai" ? openAiKey : anthropicKey;
+    const apiKey = apiKeys[provider];
     if (!apiKey) continue;
 
     // One clock per attempt: read when the attempt ends, whether it succeeded, failed or timed out.
@@ -380,9 +475,7 @@ export async function generateStructuredCompletion<T>(
 
     try {
       const attempt = await callWithLlmDeadline(provider, operation, (signal) =>
-        provider === "openai"
-          ? callOpenAi(options, apiKey, fetcher, signal)
-          : callAnthropic(options, apiKey, fetcher, signal)
+        LLM_CALLS[provider](options, apiKey, fetcher, signal)
       );
       const result: StructuredCompletionResult<T> = { ...attempt, latencyMs: elapsedMs() };
       await logUsage(result.latencyMs, result.estimatedUsd, true);
@@ -392,7 +485,7 @@ export async function generateStructuredCompletion<T>(
       // A broken base URL setting is our own misconfiguration, not a provider failure
       if (err instanceof AIProviderEndpointError) throw err;
       const errorMsg = err instanceof Error ? err.message : String(err);
-      errors.push(`${provider === "openai" ? "OpenAI" : "Anthropic"}: ${errorMsg}`);
+      errors.push(`${LLM_PROVIDER_LABELS[provider]}: ${errorMsg}`);
       // An answer we rejected was still billed; errors before any answer cost nothing
       await logUsage(latencyMs, err instanceof LlmResponseRejectedError ? err.estimatedUsd : 0, false);
     }
@@ -408,7 +501,7 @@ export async function extractStyleDna(
   input: StyleDnaInput,
   options?: {
     projectId?: string | null;
-    preferredProvider?: "openai" | "anthropic";
+    preferredProvider?: LlmProvider;
     fetchFn?: typeof fetch;
     model?: string;
   }

@@ -4,7 +4,7 @@ export interface LogProviderUsageInput {
   projectId?: string | null;
   gridId?: string | null;
   operation: "grid_llm" | "tile_image" | "tile_inpaint" | "upscale_4k" | "video_gen" | "foley_audio" | string;
-  provider: "openai" | "anthropic" | "fal" | "replicate" | string;
+  provider: "gemini" | "openai" | "anthropic" | "fal" | "replicate" | string;
   latencyMs: number;
   estimatedUsd: number;
   success?: boolean;

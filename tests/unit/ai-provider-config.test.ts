@@ -444,7 +444,7 @@ describe("AI provider configuration (fix:mocks-in-src)", () => {
       delete process.env.ANTHROPIC_API_KEY;
       const noLlm = await generateGrid(post("http://localhost:3000/api/grids/generate", body));
       expect(noLlm.status).toBe(503);
-      expect(await noLlm.json()).toEqual({ error: "No LLM provider is configured: set OPENAI_API_KEY or ANTHROPIC_API_KEY" });
+      expect(await noLlm.json()).toEqual({ error: "No LLM provider is configured: set GEMINI_API_KEY or OPENAI_API_KEY or ANTHROPIC_API_KEY" });
 
       Object.assign(process.env, providerStub().env());
       delete process.env.FAL_KEY;

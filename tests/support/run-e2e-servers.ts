@@ -40,6 +40,8 @@ async function main(): Promise<void> {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     ...stub.env(),
+    // The stub does not serve Gemini: never let a key from the shell reach the real service
+    GEMINI_API_KEY: "",
     NODE_ENV: "production",
     DATABASE_URL: E2E_DB_URL,
     STORAGE_DRIVER: "local",
