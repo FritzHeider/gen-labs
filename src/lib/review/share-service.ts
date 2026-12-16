@@ -22,6 +22,7 @@ import { gridErrorResponse } from "@/lib/grids/http";
 import { GridRequestError } from "@/lib/grids/presets";
 import {
   extractReviewAccessToken,
+  hasStudioSession,
   hashSharePassword,
   signReviewAccessToken,
   verifyReviewAccessToken,
@@ -53,7 +54,25 @@ export class ReviewAuthRequiredError extends GridRequestError {
   }
 }
 
+/**
+ * Thrown when a Studio-only frame write arrives without a share token and without a Studio session cookie.
+ */
+export class StudioSessionRequiredError extends GridRequestError {
+  public readonly requiresStudioSession = true as const;
+
+  constructor() {
+    super(401, "A share token or a Studio session is required for this action");
+    this.name = "StudioSessionRequiredError";
+  }
+}
+
 export function reviewErrorResponse(error: unknown, what: string): NextResponse {
+  if (error instanceof StudioSessionRequiredError) {
+    return NextResponse.json(
+      { error: error.message, requiresStudioSession: true },
+      { status: 401 }
+    );
+  }
   if (error instanceof ReviewAuthRequiredError) {
     return NextResponse.json(
       {
@@ -154,15 +173,11 @@ function resolveTargetGrid(shareLink: ShareLinkWithRelations): LoadedGrid | null
   return completed ?? shareLink.project.grids[0] ?? null;
 }
 
-function toReviewMeta(
-  shareLink: ShareLinkWithRelations,
-  grid: LoadedGrid
-): ReviewMetaDto {
+function toReviewMeta(shareLink: ShareLinkWithRelations): ReviewMetaDto {
   return {
     shareLinkId: shareLink.id,
     projectTitle: shareLink.project.title,
     studioBrand: shareLink.project.studioBrand ?? null,
-    gridId: grid.id,
     allowComment: shareLink.allowComment,
     expiresAt: shareLink.expiresAt ? shareLink.expiresAt.toISOString() : null,
   };
@@ -309,7 +324,7 @@ export async function resolveShareLinkForReview(
     if (!valid) {
       throw new ReviewAuthRequiredError(
         "Password required to view this review",
-        toReviewMeta(shareLink, grid)
+        toReviewMeta(shareLink)
       );
     }
   }
@@ -368,6 +383,16 @@ export async function verifyShareLinkPassword(
   };
 }
 
+/**
+ * Gate for frame writes that carry no share token. Those are Studio actions, so the request must
+ * hold the Studio session cookie; a caller that passes no Request (or only a review access token)
+ * is refused. Without this, a reviewer could drop `shareToken` and skip every share-link check.
+ */
+function assertStudioSession(accessTokenOrReq?: string | Request | null): void {
+  if (accessTokenOrReq instanceof Request && hasStudioSession(accessTokenOrReq)) return;
+  throw new StudioSessionRequiredError();
+}
+
 export async function validateShareTokenForFrameAction(
   shareToken: string,
   frame: { id: string; gridId: string; grid: { projectId: string; status: string } },
@@ -398,14 +423,10 @@ export async function validateShareTokenForFrameAction(
       passwordHash: shareLink.passwordHash,
     });
     if (!valid) {
-      const grid = resolveTargetGrid(shareLink);
-      if (grid) {
-        throw new ReviewAuthRequiredError(
-          "Review link authentication required",
-          toReviewMeta(shareLink, grid)
-        );
-      }
-      throw new GridRequestError(401, "Review link authentication required");
+      throw new ReviewAuthRequiredError(
+        "Review link authentication required",
+        toReviewMeta(shareLink)
+      );
     }
   }
 
@@ -434,6 +455,9 @@ export async function createCommentForFrame(
   const parsed = CreateFrameCommentRequestSchema.safeParse(rawBody);
   if (!parsed.success) {
     throw new GridRequestError(400, formatZodIssues(parsed.error));
+  }
+  if (!parsed.data.shareToken) {
+    assertStudioSession(accessTokenOrReq);
   }
 
   const frame = await getFrameById(frameId);
@@ -470,8 +494,10 @@ export async function createCommentForFrame(
 export async function updateFrameComment(
   frameId: string,
   commentId: string,
-  rawBody: unknown
+  rawBody: unknown,
+  req?: Request | null
 ): Promise<FrameCommentDto> {
+  assertStudioSession(req);
   const parsed = UpdateFrameCommentRequestSchema.safeParse(rawBody);
   if (!parsed.success) {
     throw new GridRequestError(400, formatZodIssues(parsed.error));
@@ -498,7 +524,12 @@ export async function updateFrameComment(
   return toFrameCommentDto(updated);
 }
 
-export async function deleteFrameComment(frameId: string, commentId: string): Promise<void> {
+export async function deleteFrameComment(
+  frameId: string,
+  commentId: string,
+  req?: Request | null
+): Promise<void> {
+  assertStudioSession(req);
   const frame = await getFrameById(frameId);
   if (!frame) {
     throw new GridRequestError(404, `Frame "${frameId}" not found`);
@@ -523,6 +554,9 @@ export async function setFrameApprovalStatus(
   const parsed = UpdateFrameApprovalRequestSchema.safeParse(rawBody);
   if (!parsed.success) {
     throw new GridRequestError(400, formatZodIssues(parsed.error));
+  }
+  if (!parsed.data.shareToken) {
+    assertStudioSession(accessTokenOrReq);
   }
 
   const frame = await getFrameById(frameId);

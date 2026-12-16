@@ -174,3 +174,70 @@ export function extractReviewAccessToken(req: Request, shareLinkId: string): str
 
   return parseCookieValue(req.headers.get("cookie"), reviewCookieName(shareLinkId));
 }
+
+const STUDIO_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+const STUDIO_SESSION_KIND = "studio";
+
+export const STUDIO_SESSION_COOKIE = "gf_studio_session";
+
+interface StudioSessionPayload {
+  k: string;
+  exp: number;
+}
+
+function signStudioSessionPayload(encodedPayload: string): string {
+  return crypto
+    .createHmac("sha256", getShareTokenSecret())
+    .update(`${STUDIO_SESSION_KIND}:${encodedPayload}`, "utf8")
+    .digest("base64url");
+}
+
+/**
+ * Issues the signed Studio session token that `POST /api/studio/session` stores in an HttpOnly cookie.
+ * It marks a browser that loaded the Studio app; review pages never receive one. It is not a login:
+ * the app has no user accounts, so anyone who can reach the Studio session endpoint can obtain it.
+ */
+export function signStudioSessionToken(ttlSeconds = STUDIO_SESSION_TTL_SECONDS): string {
+  const payload: StudioSessionPayload = {
+    k: STUDIO_SESSION_KIND,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${encodedPayload}.${signStudioSessionPayload(encodedPayload)}`;
+}
+
+/**
+ * Validates a Studio session token's signature, kind, and expiry.
+ */
+export function verifyStudioSessionToken(tokenStr: string | null | undefined): boolean {
+  if (!tokenStr || typeof tokenStr !== "string") return false;
+  const dotIdx = tokenStr.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === tokenStr.length - 1) return false;
+
+  const encodedPayload = tokenStr.slice(0, dotIdx);
+  const providedBuf = Buffer.from(tokenStr.slice(dotIdx + 1), "utf8");
+  const expectedBuf = Buffer.from(signStudioSessionPayload(encodedPayload), "utf8");
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as Partial<StudioSessionPayload>;
+    if (parsed.k !== STUDIO_SESSION_KIND) return false;
+    if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp)) return false;
+    return parsed.exp > Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
+}
+
+export function buildStudioSessionCookieOptions(req: Request) {
+  return buildReviewCookieOptions(req, STUDIO_SESSION_TTL_SECONDS);
+}
+
+/**
+ * True when the request carries a valid Studio session cookie.
+ */
+export function hasStudioSession(req: Request): boolean {
+  return verifyStudioSessionToken(parseCookieValue(req.headers.get("cookie"), STUDIO_SESSION_COOKIE));
+}

@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { ApprovalStatus, FrameCommentDto } from "@/lib/review/types";
+import { studioFetch } from "@/lib/review/studio-fetch";
 
 export interface FrameCommentsPanelProps {
   tile: {
@@ -67,7 +68,7 @@ export default function FrameCommentsPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/frames/${encodeURIComponent(tile.id)}/approval`, {
+      const res = await studioFetch(`/api/frames/${encodeURIComponent(tile.id)}/approval`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ approvalStatus }),
@@ -89,7 +90,7 @@ export default function FrameCommentsPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/frames/${encodeURIComponent(tile.id)}/comments`, {
+      const res = await studioFetch(`/api/frames/${encodeURIComponent(tile.id)}/comments`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -116,7 +117,7 @@ export default function FrameCommentsPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await studioFetch(
         `/api/frames/${encodeURIComponent(tile.id)}/comments/${encodeURIComponent(comment.id)}`,
         {
           method: "PATCH",
@@ -140,7 +141,7 @@ export default function FrameCommentsPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await studioFetch(
         `/api/frames/${encodeURIComponent(tile.id)}/comments/${encodeURIComponent(commentId)}`,
         { method: "DELETE" }
       );
