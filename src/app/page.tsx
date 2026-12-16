@@ -15,6 +15,8 @@ import {
   CornerLeftUp,
   Clapperboard,
   BarChart3,
+  Upload,
+  Image as ImageIcon,
   X,
 } from "lucide-react";
 import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
@@ -25,14 +27,18 @@ import GridCanvas, {
 } from "@/components/canvas/GridCanvas";
 import PinboardPanel from "@/components/pinboard/PinboardPanel";
 import ScriptImporterModal, { ScriptGridsCreatedPayload } from "@/components/scripts/ScriptImporterModal";
+import CubeLutSelector from "@/components/studio/CubeLutSelector";
+import CustomPresetBuilderModal from "@/components/studio/CustomPresetBuilderModal";
+import PresetCommandBar from "@/components/studio/PresetCommandBar";
 import TelemetryDashboardModal from "@/components/telemetry/TelemetryDashboardModal";
 import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
-
-interface CustomPresetOption {
-  id: string;
-  name: string;
-  description: string;
-}
+import {
+  ASPECT_RATIO_OPTIONS,
+  BUILT_IN_WORKFLOW_PRESETS,
+  CUSTOM_PRESET_PREFIX,
+  CustomWorkflowPresetDto,
+  PROMPT_STARTERS,
+} from "@/lib/grids/preset-catalog";
 
 interface PlannedFrame {
   frame_index: number;
@@ -91,32 +97,16 @@ function lineageFromGrid(grid: StoredGrid): GridLineage {
   };
 }
 
-const WORKFLOW_PRESETS = [
-  { id: "cinematic_default", label: "Cinematic Default (Panavision / 35mm)" },
-  { id: "youtube_thumbnail", label: "YouTube Thumbnail (High CTR / Expressive)" },
-  { id: "narrative_storyboard", label: "Narrative Storyboard (9-Beat Arc)" },
-  { id: "product_commercial", label: "Product Commercial (Hero / Macro / Studio)" },
-  { id: "anime_animation", label: "Anime / Animation (Sakuga / Cel-Shaded)" },
-  { id: "game_environment", label: "Game Environment (Level Design / Concept)" },
-  { id: "architectural_viz", label: "Architectural Viz (Exterior / Interior Golden Hour)" },
-];
+const MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
 
-const CUSTOM_PRESET_PREFIX = "custom:";
-
-const ASPECT_RATIOS = [
-  { id: "16:9", label: "16:9 Landscape", css: "16 / 9" },
-  { id: "9:16", label: "9:16 Vertical / Shorts", css: "9 / 16" },
-  { id: "1:1", label: "1:1 Square", css: "1 / 1" },
-  { id: "2.39:1", label: "2.39:1 Anamorphic", css: "2.39 / 1" },
-];
-
-const COLOR_LUTS = [
-  { id: "Natural", label: "Natural Rec.709" },
-  { id: "cinematic_teal_orange", label: "Cinematic Teal & Orange" },
-  { id: "bleach_bypass", label: "Bleach Bypass (High Contrast)" },
-  { id: "warm_vintage", label: "Warm Vintage (Kodak 250D)" },
-  { id: "noir_monochrome", label: "Noir Monochrome (B&W)" },
-];
+type SseStage =
+  | "idle"
+  | "planning"
+  | "plan_ready"
+  | "streaming"
+  | "compositing"
+  | "completed"
+  | "failed";
 
 const DEFAULT_COORDINATES = [
   "(0,0)", "(0,1)", "(0,2)",
@@ -187,19 +177,26 @@ export default function StudioHomePage() {
     "Cinematic sci-fi explorer in textured hazard gear standing before an ancient humming monolith in a desolate obsidian canyon, anamorphic lens flares, volumetric fog, dramatic rim lighting"
   );
   const [workflowPreset, setWorkflowPreset] = useState("cinematic_default");
-  const [customPresets, setCustomPresets] = useState<CustomPresetOption[]>([]);
+  const [customPresets, setCustomPresets] = useState<CustomWorkflowPresetDto[]>([]);
   const [aspectRatio, setAspectRatio] = useState("16:9");
   const [gridAspectRatio, setGridAspectRatio] = useState("16:9");
   const [colorLut, setColorLut] = useState("Natural");
+  const [customLutUrl, setCustomLutUrl] = useState("");
   const [referenceImageUrl, setReferenceImageUrl] = useState("");
+  const [referenceImageError, setReferenceImageError] = useState<string | null>(null);
   const [anchorSlot, setAnchorSlot] = useState(5);
   const [assetSelection, setAssetSelection] = useState<AssetSelection[]>([]);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [sseStage, setSseStage] = useState<SseStage>("idle");
   const [activeGridId, setActiveGridId] = useState<string | null>(null);
   const [generationStatus, setGenerationStatus] = useState<string>("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [compositeUrl, setCompositeUrl] = useState<string | null>(null);
+
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [editingCustomPreset, setEditingCustomPreset] = useState<CustomWorkflowPresetDto | null>(null);
+  const [presetSeedId, setPresetSeedId] = useState<string | undefined>(undefined);
 
   // Initialize 9 slots
   const [slots, setSlots] = useState<GridSlotState[]>(() =>
@@ -218,6 +215,7 @@ export default function StudioHomePage() {
   const [gridListVersion, setGridListVersion] = useState(0);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const referenceFileInputRef = useRef<HTMLInputElement | null>(null);
   /** The grid on the canvas, readable from callbacks that outlive a render. */
   const activeGridRef = useRef<string | null>(null);
 
@@ -246,13 +244,7 @@ export default function StudioHomePage() {
       }
       const json = await res.json();
       if (!cancelled && Array.isArray(json.data)) {
-        setCustomPresets(
-          json.data.map((p: CustomPresetOption) => ({
-            id: p.id,
-            name: p.name,
-            description: p.description,
-          }))
-        );
+        setCustomPresets(json.data as CustomWorkflowPresetDto[]);
       }
     })().catch((err: unknown) => {
       if (!cancelled) setErrorMessage(`Custom presets unavailable: ${describeError(err)}`);
@@ -328,7 +320,14 @@ export default function StudioHomePage() {
         });
       };
 
+      handle("plan_ready", (event) => {
+        setSseStage("plan_ready");
+        const totalFrames = typeof event.totalFrames === "number" ? event.totalFrames : 9;
+        setGenerationStatus(`Director plan ready (${totalFrames} frames). Streaming tiles...`);
+      });
+
       handle("tile_started", (event) => {
+        setSseStage("streaming");
         setSlots((prev) =>
           prev.map((s) =>
             s.frameIndex === event.frameIndex && s.status !== "completed"
@@ -339,6 +338,7 @@ export default function StudioHomePage() {
       });
 
       handle("tile_completed", (event) => {
+        setSseStage("streaming");
         setSlots((prev) =>
           prev.map((s) =>
             s.frameIndex === event.frameIndex
@@ -365,11 +365,13 @@ export default function StudioHomePage() {
       });
 
       handle("composite_ready", (event) => {
+        setSseStage("compositing");
         setCompositeUrl(event.compositeGridUrl as string);
         setGenerationStatus("Master 3×3 Contact Sheet Stitched!");
       });
 
       handle("grid_completed", () => {
+        setSseStage("completed");
         setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
         setActiveScriptBreakdown((prev) =>
           prev
@@ -385,7 +387,14 @@ export default function StudioHomePage() {
           .then((grid) => {
             const frames: GridFrameDto[] = Array.isArray(grid?.frames) ? grid.frames : [];
             if (frames.length === 9 && eventSourceRef.current === null && activeGridRef.current === gridId) {
-              setSlots(slotsFromFrames(frames));
+              setSlots((prev) =>
+                slotsFromFrames(frames).map((nextSlot) => {
+                  const existing = prev.find((p) => p.frameIndex === nextSlot.frameIndex);
+                  return existing?.latencyMs !== undefined
+                    ? { ...nextSlot, latencyMs: existing.latencyMs }
+                    : nextSlot;
+                })
+              );
               if (typeof grid.compositeGridUrl === "string") {
                 setCompositeUrl(grid.compositeGridUrl);
               }
@@ -397,6 +406,7 @@ export default function StudioHomePage() {
       });
 
       handle("grid_failed", (event) => {
+        setSseStage("failed");
         const failed = Array.isArray(event.failedFrameIndexes)
           ? (event.failedFrameIndexes as number[])
           : [];
@@ -513,11 +523,14 @@ export default function StudioHomePage() {
           })
         );
         if (grid.status === "generating") {
+          setSseStage("streaming");
           setGenerationStatus("Grid is generating...");
           followGridStream(grid.id, `/api/grids/${grid.id}/stream`);
         } else if (grid.status === "completed") {
+          setSseStage("completed");
           setGenerationStatus(`Opened grid #${grid.id.slice(-8)}`);
         } else {
+          setSseStage("failed");
           setGenerationStatus(`Opened grid #${grid.id.slice(-8)} (${grid.status})`);
         }
       } catch (err: unknown) {
@@ -526,6 +539,35 @@ export default function StudioHomePage() {
     },
     [followGridStream]
   );
+
+  const handleReferenceFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setReferenceImageError(null);
+    if (!file.type.startsWith("image/")) {
+      setReferenceImageError("Please select an image file (PNG, JPEG, or WebP).");
+      return;
+    }
+    if (file.size > MAX_REFERENCE_IMAGE_BYTES) {
+      setReferenceImageError(
+        `Reference image is ${(file.size / (1024 * 1024)).toFixed(2)} MB (max 10 MB).`
+      );
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setReferenceImageUrl(reader.result);
+      }
+    };
+    reader.onerror = () => {
+      setReferenceImageError("Could not read the selected reference image file.");
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleStartGeneration = async () => {
     if (!userPrompt.trim() && !referenceImageUrl.trim()) {
@@ -537,6 +579,7 @@ export default function StudioHomePage() {
     eventSourceRef.current = null;
 
     setIsGenerating(true);
+    setSseStage("planning");
     setErrorMessage(null);
     setCompositeUrl(null);
     activeGridRef.current = null;
@@ -567,6 +610,7 @@ export default function StudioHomePage() {
       }
 
       const isCustomPreset = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
+      const trimmedCustomLutUrl = customLutUrl.trim();
       const payload = {
         projectId: activeProjectId,
         userPrompt: userPrompt.trim(),
@@ -578,6 +622,7 @@ export default function StudioHomePage() {
           : undefined,
         aspectRatio,
         colorLut,
+        customLutUrl: trimmedCustomLutUrl || undefined,
         assetLockerTokens: assetSelection.length > 0 ? assetSelection : undefined,
       };
 
@@ -592,6 +637,7 @@ export default function StudioHomePage() {
       }
 
       const data = await res.json();
+      setSseStage("plan_ready");
       showStartedGrid({
         gridId: data.gridId,
         streamUrl: data.streamUrl,
@@ -600,6 +646,7 @@ export default function StudioHomePage() {
         status: "Director plan locked. Generating 9 tiles concurrently...",
       });
     } catch (err: unknown) {
+      setSseStage("failed");
       setErrorMessage(describeError(err));
       setIsGenerating(false);
       setGenerationStatus("Error during generation");
@@ -715,12 +762,12 @@ export default function StudioHomePage() {
   const shownLineage = lineage && lineage.gridId === activeGridId ? lineage : null;
 
   const tileAspectCss =
-    ASPECT_RATIOS.find((a) => a.id === gridAspectRatio)?.css ?? "16 / 9";
+    ASPECT_RATIO_OPTIONS.find((a) => a.id === gridAspectRatio)?.css ?? "16 / 9";
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#090a0f] text-slate-100 flex flex-col">
       {/* Top Studio Navbar */}
-      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur-md px-6 py-4 flex items-center justify-between sticky top-0 z-50">
+      <header className="border-b border-slate-800 bg-slate-900/70 backdrop-blur-md px-6 py-4 flex items-center justify-between gap-4 flex-wrap sticky top-0 z-50">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
             <Sparkles className="w-5 h-5 text-white" />
@@ -729,11 +776,11 @@ export default function StudioHomePage() {
             <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
               GridForge Studio <span className="text-xs px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-400 font-semibold border border-indigo-500/30">V2</span>
             </h1>
-            <p className="text-xs text-slate-400">3×3 Visual Ideation & AI Storyboard Engine</p>
+            <p className="text-xs text-slate-400">3×3 Visual Ideation &amp; AI Storyboard Engine</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs text-slate-400">
+        <div className="flex items-center gap-3 flex-wrap text-xs text-slate-400">
           <button
             type="button"
             data-testid="open-telemetry-dashboard"
@@ -743,9 +790,22 @@ export default function StudioHomePage() {
             <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
             <span>Telemetry &amp; Credits</span>
           </button>
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/60">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            <span>Real-time SSE Active</span>
+          <div
+            data-testid="sse-status-pill"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/60"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isGenerating
+                  ? "bg-indigo-400 animate-ping"
+                  : sseStage === "failed"
+                    ? "bg-rose-400"
+                    : "bg-emerald-400 animate-pulse"
+              }`}
+            />
+            <span>
+              {isGenerating ? `SSE: ${sseStage.replace("_", " ")}` : "Real-time SSE Active"}
+            </span>
           </div>
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/60">
             <Film className="w-3.5 h-3.5 text-indigo-400" />
@@ -755,7 +815,30 @@ export default function StudioHomePage() {
       </header>
 
       {/* Main Studio Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+        <PresetCommandBar
+          workflowPreset={workflowPreset}
+          customPresets={customPresets}
+          disabled={isGenerating}
+          onSelectPreset={setWorkflowPreset}
+          onOpenNewBuilder={() => {
+            setEditingCustomPreset(null);
+            setPresetSeedId(undefined);
+            setPresetModalOpen(true);
+          }}
+          onOpenCloneActive={() => {
+            setEditingCustomPreset(null);
+            setPresetSeedId(workflowPreset);
+            setPresetModalOpen(true);
+          }}
+          onOpenEditCustom={(preset) => {
+            setEditingCustomPreset(preset);
+            setPresetSeedId(undefined);
+            setPresetModalOpen(true);
+          }}
+        />
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Director Controls */}
         <div className="lg:col-span-4 space-y-6">
           <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
@@ -775,109 +858,210 @@ export default function StudioHomePage() {
               </button>
             </div>
 
-            {/* Prompt Textarea */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-400">Cinematic Prompt</label>
+            {/* Prompt Textarea + Quick Starters */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="director-prompt-input" className="text-xs font-medium text-slate-400">
+                  Plain-Language Scene Concept
+                </label>
+                <span className="text-[10px] text-slate-500">Zero prompt syntax needed</span>
+              </div>
               <textarea
+                id="director-prompt-input"
+                data-testid="director-prompt-input"
                 value={userPrompt}
                 onChange={(e) => setUserPrompt(e.target.value)}
                 rows={4}
+                disabled={isGenerating}
                 placeholder="Describe your scene, subject, lighting, and environment..."
-                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition resize-none"
+                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition resize-none disabled:opacity-50"
               />
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[10px] text-slate-500 mr-0.5">Starters:</span>
+                {PROMPT_STARTERS.map((starter) => (
+                  <button
+                    key={starter.id}
+                    type="button"
+                    disabled={isGenerating}
+                    data-testid={`prompt-starter-${starter.id}`}
+                    onClick={() => {
+                      setUserPrompt(starter.prompt);
+                      setWorkflowPreset(starter.preset);
+                      setAspectRatio(starter.aspectRatio);
+                    }}
+                    className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 hover:border-indigo-500/50 text-[10px] text-slate-300 hover:text-white cursor-pointer disabled:opacity-50 transition"
+                  >
+                    {starter.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {/* Workflow Preset */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-400">Workflow Preset</label>
-              <select
-                value={workflowPreset}
-                onChange={(e) => setWorkflowPreset(e.target.value)}
-                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              >
-                <optgroup label="Built-in presets">
-                  {WORKFLOW_PRESETS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </optgroup>
-                {customPresets.length > 0 && (
-                  <optgroup label="Custom presets">
-                    {customPresets.map((p) => (
-                      <option
-                        key={p.id}
-                        value={`${CUSTOM_PRESET_PREFIX}${p.id}`}
-                        title={p.description}
-                      >
-                        {p.name}
+            {/* Synchronized Workflow Preset & Aspect Ratio */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="director-preset-select" className="text-xs font-medium text-slate-400">
+                  Workflow Preset
+                </label>
+                <select
+                  id="director-preset-select"
+                  data-testid="director-preset-select"
+                  value={workflowPreset}
+                  disabled={isGenerating}
+                  onChange={(e) => setWorkflowPreset(e.target.value)}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                >
+                  <optgroup label="Built-in presets">
+                    {BUILT_IN_WORKFLOW_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
                       </option>
                     ))}
                   </optgroup>
-                )}
-              </select>
-            </div>
+                  {customPresets.length > 0 && (
+                    <optgroup label="Custom presets">
+                      {customPresets.map((p) => (
+                        <option
+                          key={p.id}
+                          value={`${CUSTOM_PRESET_PREFIX}${p.id}`}
+                          title={p.description}
+                        >
+                          {p.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
 
-            {/* Aspect Ratio & Color LUT Row */}
-            <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-400">Aspect Ratio</label>
+                <label htmlFor="director-aspect-select" className="text-xs font-medium text-slate-400">
+                  Aspect Ratio
+                </label>
                 <select
+                  id="director-aspect-select"
+                  data-testid="director-aspect-select"
                   value={aspectRatio}
+                  disabled={isGenerating}
                   onChange={(e) => setAspectRatio(e.target.value)}
-                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
                 >
-                  {ASPECT_RATIOS.map((a) => (
+                  {ASPECT_RATIO_OPTIONS.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.label}
                     </option>
                   ))}
                 </select>
               </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-400">.cube 3D LUT</label>
-                <select
-                  value={colorLut}
-                  onChange={(e) => setColorLut(e.target.value)}
-                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                >
-                  {COLOR_LUTS.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
 
-            {/* Optional Reference Image & Anchor Slot */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-400">Reference Image URL (Optional Anchor)</label>
+            {/* Built-in & Custom .cube 3D LUT Selector */}
+            <CubeLutSelector
+              colorLut={colorLut}
+              customLutUrl={customLutUrl}
+              onColorLutChange={setColorLut}
+              onCustomLutUrlChange={setCustomLutUrl}
+              disabled={isGenerating}
+            />
+
+            {/* Optional Reference Image (URL or File Upload) & Anchor Slot */}
+            <div className="space-y-2 rounded-lg border border-slate-800/90 bg-slate-950/70 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="reference-image-url-input"
+                  className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
+                >
+                  <ImageIcon className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Reference Anchor (Optional)</span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => referenceFileInputRef.current?.click()}
+                    data-testid="reference-image-upload-btn"
+                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Upload className="w-3 h-3 text-indigo-400" />
+                    <span>Upload Image</span>
+                  </button>
+                  <input
+                    ref={referenceFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/*"
+                    disabled={isGenerating}
+                    onChange={handleReferenceFileChange}
+                    data-testid="reference-image-file-input"
+                    className="sr-only"
+                    aria-label="Upload reference anchor image"
+                  />
+                </div>
+              </div>
+
               <input
+                id="reference-image-url-input"
                 type="text"
                 value={referenceImageUrl}
-                onChange={(e) => setReferenceImageUrl(e.target.value)}
-                placeholder="https://... or data:image/..."
-                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                disabled={isGenerating}
+                onChange={(e) => {
+                  setReferenceImageError(null);
+                  setReferenceImageUrl(e.target.value);
+                }}
+                placeholder="https://..., /media/..., or upload image"
+                data-testid="reference-image-url-input"
+                className="w-full rounded-lg bg-slate-900 border border-slate-800 px-3 py-1.5 text-xs text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
               />
-            </div>
 
-            {referenceImageUrl && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-400">Anchor Slot (1–9)</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={9}
-                  value={anchorSlot}
-                  onChange={(e) =>
-                    setAnchorSlot(Math.min(9, Math.max(1, Math.round(Number(e.target.value)) || 5)))
-                  }
-                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-            )}
+              {referenceImageError && (
+                <p role="alert" className="text-[11px] text-rose-400">
+                  {referenceImageError}
+                </p>
+              )}
+
+              {referenceImageUrl.trim() && (
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <img
+                      src={referenceImageUrl}
+                      alt="Reference anchor preview"
+                      className="w-10 h-10 rounded object-cover border border-slate-700 bg-black shrink-0"
+                    />
+                    <div className="space-y-1">
+                      <label htmlFor="anchor-slot-select" className="block text-[10px] text-slate-400">
+                        Anchor Slot (1–9)
+                      </label>
+                      <select
+                        id="anchor-slot-select"
+                        data-testid="anchor-slot-select"
+                        value={anchorSlot}
+                        disabled={isGenerating}
+                        onChange={(e) => setAnchorSlot(Number(e.target.value))}
+                        className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((slotNum) => (
+                          <option key={slotNum} value={slotNum}>
+                            Slot #{slotNum} {slotNum === 5 ? "(Center)" : slotNum === 1 ? "(Top-Left)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => {
+                      setReferenceImageUrl("");
+                      setReferenceImageError(null);
+                    }}
+                    data-testid="reference-image-clear"
+                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>Clear</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {/* Error Message Alert */}
             {errorMessage && (
@@ -889,6 +1073,8 @@ export default function StudioHomePage() {
 
             {/* Generate Button */}
             <button
+              type="button"
+              data-testid="generate-grid-btn"
               onClick={handleStartGeneration}
               disabled={isGenerating}
               className="w-full py-3 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/30 transition cursor-pointer disabled:cursor-not-allowed"
@@ -1044,6 +1230,8 @@ export default function StudioHomePage() {
             slots={slots}
             tileAspectCss={tileAspectCss}
             editable={gridEditable}
+            isGenerating={isGenerating}
+            generationStatus={generationStatus}
             aspectRatio={gridAspectRatio}
             projectTitle={projectMeta.title}
             studioBrand={projectMeta.studioBrand}
@@ -1113,7 +1301,35 @@ export default function StudioHomePage() {
             />
           )}
         </div>
+        </div>
       </main>
+
+      <CustomPresetBuilderModal
+        open={presetModalOpen}
+        editingPreset={editingCustomPreset}
+        initialSeedPresetId={presetSeedId}
+        customPresets={customPresets}
+        onClose={() => {
+          setPresetModalOpen(false);
+          setEditingCustomPreset(null);
+          setPresetSeedId(undefined);
+        }}
+        onSaved={(saved) => {
+          setCustomPresets((prev) => {
+            const exists = prev.some((p) => p.id === saved.id);
+            return exists
+              ? prev.map((p) => (p.id === saved.id ? saved : p))
+              : [saved, ...prev];
+          });
+          setWorkflowPreset(`${CUSTOM_PRESET_PREFIX}${saved.id}`);
+        }}
+        onDeleted={(deletedId) => {
+          setCustomPresets((prev) => prev.filter((p) => p.id !== deletedId));
+          setWorkflowPreset((current) =>
+            current === `${CUSTOM_PRESET_PREFIX}${deletedId}` ? "cinematic_default" : current
+          );
+        }}
+      />
 
       <ScriptImporterModal
         open={scriptModalOpen}
@@ -1131,6 +1347,11 @@ export default function StudioHomePage() {
         customPresets={customPresets}
         assetSelection={assetSelection}
         disabled={isGenerating}
+        onOpenCustomPresetBuilder={() => {
+          setEditingCustomPreset(null);
+          setPresetSeedId(undefined);
+          setPresetModalOpen(true);
+        }}
         onClose={() => setScriptModalOpen(false)}
         onGridsCreated={handleScriptGridsCreated}
       />

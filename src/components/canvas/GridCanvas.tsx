@@ -123,6 +123,8 @@ export interface GridCanvasProps {
   tileAspectCss: string;
   /** True once the grid is completed and nothing is generating: tiles can then be moved. */
   editable: boolean;
+  isGenerating?: boolean;
+  generationStatus?: string;
   aspectRatio?: string;
   projectTitle?: string;
   studioBrand?: string;
@@ -189,6 +191,8 @@ export default function GridCanvas({
   slots,
   tileAspectCss,
   editable,
+  isGenerating = false,
+  generationStatus,
   aspectRatio,
   projectTitle,
   studioBrand,
@@ -239,6 +243,16 @@ export default function GridCanvas({
 
   const locked = busy || historyPending;
   const canEdit = editable && gridId !== null && !locked;
+
+  const completedTileCount = slots.filter((slot) => slot.status === "completed").length;
+  const failedTileCount = slots.filter((slot) => slot.status === "failed").length;
+  const activeGeneratingCount = slots.filter((slot) => slot.status === "generating").length;
+  const hasStreamProgress =
+    isGenerating ||
+    activeGeneratingCount > 0 ||
+    failedTileCount > 0 ||
+    slots.some((slot) => slot.latencyMs !== undefined);
+  const progressPercent = Math.round(((completedTileCount + failedTileCount) / 9) * 100);
 
   const loadHistory = useCallback(
     async (forGridId: string) => {
@@ -717,6 +731,48 @@ export default function GridCanvas({
         </div>
       </div>
 
+      {hasStreamProgress && (
+        <div
+          data-testid="sse-progress-bar"
+          className="rounded-lg border border-indigo-500/30 bg-slate-950/90 px-3.5 py-2.5 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-3 text-xs flex-wrap">
+            <div className="flex items-center gap-2 text-slate-200 min-w-0">
+              {isGenerating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+              ) : failedTileCount > 0 ? (
+                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              )}
+              <span className="truncate font-medium">
+                {generationStatus || (isGenerating ? "Streaming 3×3 tiles via SSE..." : "Stream complete")}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[11px] shrink-0">
+              <span className="text-indigo-300" data-testid="sse-progress-count">
+                {completedTileCount} / 9 rendered
+              </span>
+              {failedTileCount > 0 && (
+                <span className="text-rose-400">({failedTileCount} failed)</span>
+              )}
+            </div>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className={`h-full transition-all duration-300 ${
+                failedTileCount > 0
+                  ? "bg-amber-500"
+                  : completedTileCount === 9
+                    ? "bg-emerald-500"
+                    : "bg-indigo-500"
+              }`}
+              style={{ width: `${Math.max(isGenerating ? 6 : 0, progressPercent)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {editable && (
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. The camera button
@@ -829,9 +885,14 @@ export default function GridCanvas({
                   </span>
                 </div>
               ) : slot.status === "generating" ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 text-slate-400 text-xs">
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-900 via-slate-800/70 to-slate-900 animate-pulse text-slate-300 text-xs px-3 text-center">
                   <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-                  <span>Slot {slot.frameIndex} Generating...</span>
+                  <span className="font-mono text-[11px] text-indigo-300">
+                    Slot {slot.frameIndex} {slot.gridCoordinate}
+                  </span>
+                  <span className="text-[11px] text-slate-300 line-clamp-2">
+                    {slot.shotType ? `Rendering ${slot.shotType}...` : "Generating tile..."}
+                  </span>
                 </div>
               ) : (
                 <div className="absolute inset-0 flex items-center justify-center text-slate-700 text-xs font-mono">
@@ -1035,6 +1096,17 @@ export default function GridCanvas({
                       }`}
                     >
                       {approvalStatus === "approved" ? "Approved" : "Revision"}
+                    </span>
+                  )}
+                  {slot.latencyMs !== undefined && (
+                    <span
+                      title={`Rendered in ${Math.round(slot.latencyMs)}ms`}
+                      data-testid={`grid-tile-latency-${slot.frameIndex}`}
+                      className="px-1 py-0.5 rounded bg-black/70 border border-slate-700 font-mono text-[9px] text-emerald-300"
+                    >
+                      {slot.latencyMs >= 1000
+                        ? `${(slot.latencyMs / 1000).toFixed(1)}s`
+                        : `${Math.round(slot.latencyMs)}ms`}
                     </span>
                   )}
                   {slot.status === "completed" && (

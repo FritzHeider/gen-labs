@@ -13,33 +13,13 @@ import {
   X,
 } from "lucide-react";
 import type { AssetSelection } from "@/components/assets/AssetLockerPanel";
-
-const WORKFLOW_PRESETS = [
-  { id: "narrative_storyboard", label: "Narrative Storyboard (9-Beat Arc)" },
-  { id: "cinematic_default", label: "Cinematic Default (Panavision / 35mm)" },
-  { id: "youtube_thumbnail", label: "YouTube Thumbnail (High CTR / Expressive)" },
-  { id: "product_commercial", label: "Product Commercial (Hero / Macro / Studio)" },
-  { id: "anime_animation", label: "Anime / Animation (Sakuga / Cel-Shaded)" },
-  { id: "game_environment", label: "Game Environment (Level Design / Concept)" },
-  { id: "architectural_viz", label: "Architectural Viz (Exterior / Interior Golden Hour)" },
-];
-
-const CUSTOM_PRESET_PREFIX = "custom:";
-
-const ASPECT_RATIOS = [
-  { id: "16:9", label: "16:9 Landscape" },
-  { id: "9:16", label: "9:16 Vertical / Shorts" },
-  { id: "1:1", label: "1:1 Square" },
-  { id: "2.39:1", label: "2.39:1 Anamorphic" },
-];
-
-const COLOR_LUTS = [
-  { id: "Natural", label: "Natural Rec.709" },
-  { id: "cinematic_teal_orange", label: "Cinematic Teal & Orange" },
-  { id: "bleach_bypass", label: "Bleach Bypass (High Contrast)" },
-  { id: "warm_vintage", label: "Warm Vintage (Kodak 250D)" },
-  { id: "noir_monochrome", label: "Noir Monochrome (B&W)" },
-];
+import CubeLutSelector from "@/components/studio/CubeLutSelector";
+import {
+  ASPECT_RATIO_OPTIONS,
+  BUILT_IN_WORKFLOW_PRESETS,
+  CUSTOM_PRESET_PREFIX,
+  CustomWorkflowPresetDto,
+} from "@/lib/grids/preset-catalog";
 
 const SAMPLE_SCRIPTS = {
   screenplay: `INT. OBSERVATORY LAB - NIGHT
@@ -138,9 +118,10 @@ export interface ScriptImporterModalProps {
   open: boolean;
   projectId: string;
   ensureProject: () => Promise<string>;
-  customPresets: Array<{ id: string; name: string; description: string }>;
+  customPresets: CustomWorkflowPresetDto[];
   assetSelection: AssetSelection[];
   disabled?: boolean;
+  onOpenCustomPresetBuilder?: () => void;
   onClose: () => void;
   onGridsCreated: (payload: ScriptGridsCreatedPayload) => void;
 }
@@ -164,6 +145,7 @@ export default function ScriptImporterModal({
   customPresets,
   assetSelection,
   disabled,
+  onOpenCustomPresetBuilder,
   onClose,
   onGridsCreated,
 }: ScriptImporterModalProps) {
@@ -173,6 +155,7 @@ export default function ScriptImporterModal({
   const [workflowPreset, setWorkflowPreset] = useState("narrative_storyboard");
   const [aspectRatio, setAspectRatio] = useState("16:9");
   const [colorLut, setColorLut] = useState("Natural");
+  const [customLutUrl, setCustomLutUrl] = useState("");
 
   const [preview, setPreview] = useState<ScriptPlanOnlyResponse | null>(null);
   const [selectedSceneIndexes, setSelectedSceneIndexes] = useState<number[]>([]);
@@ -189,17 +172,25 @@ export default function ScriptImporterModal({
     setSelectedSceneIndexes([]);
   };
 
+  const resolvedWorkflowPreset =
+    workflowPreset.startsWith(CUSTOM_PRESET_PREFIX) &&
+    !customPresets.some((p) => `${CUSTOM_PRESET_PREFIX}${p.id}` === workflowPreset)
+      ? "narrative_storyboard"
+      : workflowPreset;
+
   const buildRequestBody = (activeProjectId: string, planOnly: boolean) => {
-    const isCustom = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
+    const isCustom = resolvedWorkflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
+    const trimmedCustomLutUrl = customLutUrl.trim();
     const body: Record<string, unknown> = {
       projectId: activeProjectId,
       scriptText,
       scriptFormat,
       maxGrids,
-      workflowPreset: isCustom ? "custom" : workflowPreset,
-      ...(isCustom ? { customPresetId: workflowPreset.slice(CUSTOM_PRESET_PREFIX.length) } : {}),
+      workflowPreset: isCustom ? "custom" : resolvedWorkflowPreset,
+      ...(isCustom ? { customPresetId: resolvedWorkflowPreset.slice(CUSTOM_PRESET_PREFIX.length) } : {}),
       aspectRatio,
       colorLut,
+      ...(trimmedCustomLutUrl ? { customLutUrl: trimmedCustomLutUrl } : {}),
       planOnly,
       ...(assetSelection.length > 0 ? { assetLockerTokens: assetSelection } : {}),
     };
@@ -389,7 +380,7 @@ export default function ScriptImporterModal({
           />
 
           {/* Configuration Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <label className="space-y-1 text-[11px] text-slate-400">
               <span>Script Format</span>
               <select
@@ -429,17 +420,30 @@ export default function ScriptImporterModal({
               </select>
             </label>
 
-            <label className="space-y-1 text-[11px] text-slate-400 sm:col-span-1 col-span-2">
-              <span>Workflow Preset</span>
+            <div className="space-y-1 text-[11px] text-slate-400 col-span-2 sm:col-span-1">
+              <div className="flex items-center justify-between gap-2">
+                <span>Workflow Preset</span>
+                {onOpenCustomPresetBuilder && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={onOpenCustomPresetBuilder}
+                    data-testid="script-open-custom-preset-builder"
+                    className="text-[10px] text-indigo-400 hover:text-indigo-300 cursor-pointer disabled:opacity-50"
+                  >
+                    + Custom
+                  </button>
+                )}
+              </div>
               <select
-                value={workflowPreset}
+                value={resolvedWorkflowPreset}
                 disabled={isBusy}
                 data-testid="script-preset-select"
                 onChange={(e) => setWorkflowPreset(e.target.value)}
                 className={fieldClass}
               >
                 <optgroup label="Built-in presets">
-                  {WORKFLOW_PRESETS.map((p) => (
+                  {BUILT_IN_WORKFLOW_PRESETS.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}
                     </option>
@@ -455,7 +459,7 @@ export default function ScriptImporterModal({
                   </optgroup>
                 )}
               </select>
-            </label>
+            </div>
 
             <label className="space-y-1 text-[11px] text-slate-400">
               <span>Aspect Ratio</span>
@@ -466,31 +470,23 @@ export default function ScriptImporterModal({
                 onChange={(e) => setAspectRatio(e.target.value)}
                 className={fieldClass}
               >
-                {ASPECT_RATIOS.map((a) => (
+                {ASPECT_RATIO_OPTIONS.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.label}
                   </option>
                 ))}
               </select>
             </label>
-
-            <label className="space-y-1 text-[11px] text-slate-400">
-              <span>Color LUT</span>
-              <select
-                value={colorLut}
-                disabled={isBusy}
-                data-testid="script-lut-select"
-                onChange={(e) => setColorLut(e.target.value)}
-                className={fieldClass}
-              >
-                {COLOR_LUTS.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            </label>
           </div>
+
+          <CubeLutSelector
+            colorLut={colorLut}
+            customLutUrl={customLutUrl}
+            onColorLutChange={setColorLut}
+            onCustomLutUrlChange={setCustomLutUrl}
+            disabled={isBusy}
+            testIdPrefix="script-"
+          />
 
           {assetSelection.length > 0 && (
             <div className="px-3 py-2 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-[11px] text-indigo-300 flex items-center gap-2">
