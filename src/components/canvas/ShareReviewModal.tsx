@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { ShareLinkDto } from "@/lib/review/types";
+import { studioFetch } from "@/lib/review/studio-fetch";
 
 export interface ShareReviewModalProps {
   open: boolean;
@@ -56,7 +57,7 @@ export default function ShareReviewModal({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/grids/${encodeURIComponent(forGridId)}/share`);
+      const res = await studioFetch(`/api/grids/${encodeURIComponent(forGridId)}/share`);
       if (!res.ok) {
         throw new Error(await readShareError(res, "Failed to load share links"));
       }
@@ -95,7 +96,7 @@ export default function ShareReviewModal({
       if (expiryHours) {
         payload.expiresInHours = Number(expiryHours);
       }
-      const res = await fetch(`/api/grids/${encodeURIComponent(gridId)}/share`, {
+      const res = await studioFetch(`/api/grids/${encodeURIComponent(gridId)}/share`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -118,7 +119,7 @@ export default function ShareReviewModal({
     setRevokingId(shareId);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await studioFetch(
         `/api/grids/${encodeURIComponent(gridId)}/share/${encodeURIComponent(shareId)}`,
         { method: "DELETE" }
       );

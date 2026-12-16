@@ -124,6 +124,8 @@ Open `http://localhost:3000`.
   - `s3`: Uses `@aws-sdk/client-s3` with `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and `S3_PUBLIC_BASE_URL`.
 - **Client Review Signing (`SHARE_TOKEN_SECRET`):**
   - Always set a strong `SHARE_TOKEN_SECRET` (or `AUTH_SECRET`) in production. When omitted, `src/lib/review/share-auth.ts` generates a random in-memory secret per process, which invalidates active client review cookies/tokens on restart or across workers.
+- **Studio Access Key (`STUDIO_ACCESS_KEY`):**
+  - Set `STUDIO_ACCESS_KEY` whenever review links go to people who must not act as the Studio. Review pages share the Studio's origin and there are no user accounts: with the key set, `POST /api/studio/session` issues the Studio session cookie only to a caller presenting the key (the Studio prompts the operator once per browser), and that session is required for share-link create/list/revoke, comment resolve/edit/delete, and comment/approval writes without a share token. Without the key, any caller that can reach the server can obtain the session, so `allowComment=false` is not enforced against a reviewer who calls the API directly. The other Studio routes (for example `GET /api/grids/[gridId]`) are not gated by this key.
 - **Process Topology (SSE & Grid Locks):**
   - `GridStreamManager` (`src/lib/grids/grid-stream-manager.ts`) and per-grid mutation locks (`withGridLock`) run in-process. Deploy as a single Node.js instance (or ensure sticky routing to the originating instance during active generation streams).
 - **Provider Gateway & Timeout Overrides:**

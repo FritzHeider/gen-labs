@@ -94,7 +94,9 @@ test.describe("GridForge Studio V2 — Video Sequence, Foley Audio, Studio Expor
     await expect(page.getByTestId("share-review-modal")).toBeVisible();
 
     const sharePromise = page.waitForResponse(
-      (res) => res.url().includes("/share") && res.request().method() === "POST"
+      // The first Studio write in a fresh browser is answered 401 until `studioFetch` obtains the
+      // Studio session and repeats it; the create result is the response that follows.
+      (res) => res.url().includes("/share") && res.request().method() === "POST" && res.status() !== 401
     );
     await page.getByTestId("share-create-submit").click();
     expect((await sharePromise).status()).toBe(201);

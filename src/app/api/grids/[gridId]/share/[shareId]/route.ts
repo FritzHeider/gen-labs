@@ -5,12 +5,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function DELETE(
-  _req: NextRequest | Request,
+  req: NextRequest | Request,
   props: { params: Promise<{ gridId: string; shareId: string }> }
 ) {
   const { gridId, shareId } = await props.params;
   try {
-    await revokeGridShareLink(gridId, shareId);
+    await revokeGridShareLink(gridId, shareId, req);
     return NextResponse.json({ success: true, deletedId: shareId }, { status: 200 });
   } catch (error: unknown) {
     return reviewErrorResponse(error, "Delete grid share link");

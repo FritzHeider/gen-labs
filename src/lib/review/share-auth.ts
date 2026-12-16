@@ -182,7 +182,43 @@ export const STUDIO_SESSION_COOKIE = "gf_studio_session";
 
 interface StudioSessionPayload {
   k: string;
+  ak: string;
   exp: number;
+}
+
+function getStudioAccessKey(): string {
+  return process.env.STUDIO_ACCESS_KEY?.trim() ?? "";
+}
+
+/**
+ * True when `STUDIO_ACCESS_KEY` is configured, i.e. when the Studio session is only issued to a
+ * caller that presents the key. This is what keeps a reviewer on a share link out of the Studio
+ * writes: the review page is served from the same origin as the Studio and the app has no accounts,
+ * so without a key anyone who can reach the server can obtain the Studio session.
+ */
+export function isStudioAccessKeyRequired(): boolean {
+  return getStudioAccessKey().length > 0;
+}
+
+/**
+ * Compares a presented Studio access key with `STUDIO_ACCESS_KEY` in constant time.
+ * Always false when no key is configured.
+ */
+export function verifyStudioAccessKey(candidate: unknown): boolean {
+  const configured = getStudioAccessKey();
+  if (!configured || typeof candidate !== "string" || !candidate) return false;
+  const expected = crypto.createHash("sha256").update(configured, "utf8").digest();
+  const actual = crypto.createHash("sha256").update(candidate.trim(), "utf8").digest();
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+/**
+ * Digest that ties a Studio session to the access key in force when it was issued, so a session
+ * minted before a key was configured (or under a previous key) stops being accepted.
+ */
+function studioAccessKeyBinding(): string {
+  const configured = getStudioAccessKey();
+  return configured ? hashDigestPrefix(configured) : "";
 }
 
 function signStudioSessionPayload(encodedPayload: string): string {
@@ -194,12 +230,14 @@ function signStudioSessionPayload(encodedPayload: string): string {
 
 /**
  * Issues the signed Studio session token that `POST /api/studio/session` stores in an HttpOnly cookie.
- * It marks a browser that loaded the Studio app; review pages never receive one. It is not a login:
- * the app has no user accounts, so anyone who can reach the Studio session endpoint can obtain it.
+ * It marks a browser that loaded the Studio app; review pages never receive one. The app has no user
+ * accounts: with `STUDIO_ACCESS_KEY` set the endpoint only issues it to a caller presenting that key,
+ * and without it anyone who can reach the endpoint can obtain it.
  */
 export function signStudioSessionToken(ttlSeconds = STUDIO_SESSION_TTL_SECONDS): string {
   const payload: StudioSessionPayload = {
     k: STUDIO_SESSION_KIND,
+    ak: studioAccessKeyBinding(),
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -207,7 +245,7 @@ export function signStudioSessionToken(ttlSeconds = STUDIO_SESSION_TTL_SECONDS):
 }
 
 /**
- * Validates a Studio session token's signature, kind, and expiry.
+ * Validates a Studio session token's signature, kind, access-key binding, and expiry.
  */
 export function verifyStudioSessionToken(tokenStr: string | null | undefined): boolean {
   if (!tokenStr || typeof tokenStr !== "string") return false;
@@ -224,6 +262,7 @@ export function verifyStudioSessionToken(tokenStr: string | null | undefined): b
   try {
     const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as Partial<StudioSessionPayload>;
     if (parsed.k !== STUDIO_SESSION_KIND) return false;
+    if (parsed.ak !== studioAccessKeyBinding()) return false;
     if (typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp)) return false;
     return parsed.exp > Math.floor(Date.now() / 1000);
   } catch {

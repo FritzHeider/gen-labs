@@ -3,7 +3,9 @@ import {
   STUDIO_SESSION_COOKIE,
   hasStudioSession,
   signReviewAccessToken,
+  isStudioAccessKeyRequired,
   signStudioSessionToken,
+  verifyStudioAccessKey,
   verifyStudioSessionToken,
 } from "@/lib/review/share-auth";
 import { STUDIO_SESSION_ENDPOINT, studioFetch } from "@/lib/review/studio-fetch";
@@ -34,6 +36,49 @@ describe("Studio session token", () => {
     expect(hasStudioSession(withCookie(reviewToken))).toBe(false);
 
     expect(hasStudioSession(new Request("http://localhost:3000/api/frames/f1/approval"))).toBe(false);
+  });
+});
+
+describe("Studio access key", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is not required and never verifies when STUDIO_ACCESS_KEY is unset or blank", () => {
+    vi.stubEnv("STUDIO_ACCESS_KEY", "");
+    expect(isStudioAccessKeyRequired()).toBe(false);
+    expect(verifyStudioAccessKey("")).toBe(false);
+    expect(verifyStudioAccessKey("anything")).toBe(false);
+
+    vi.stubEnv("STUDIO_ACCESS_KEY", "   ");
+    expect(isStudioAccessKeyRequired()).toBe(false);
+    expect(verifyStudioAccessKey("   ")).toBe(false);
+  });
+
+  it("verifies only the configured key and binds issued sessions to it", () => {
+    const openSession = signStudioSessionToken();
+
+    vi.stubEnv("STUDIO_ACCESS_KEY", "operator-key-1");
+    expect(isStudioAccessKeyRequired()).toBe(true);
+    expect(verifyStudioAccessKey("operator-key-1")).toBe(true);
+    expect(verifyStudioAccessKey(" operator-key-1 ")).toBe(true);
+    expect(verifyStudioAccessKey("operator-key-2")).toBe(false);
+    expect(verifyStudioAccessKey("operator-key-")).toBe(false);
+    expect(verifyStudioAccessKey("")).toBe(false);
+    expect(verifyStudioAccessKey(undefined)).toBe(false);
+    expect(verifyStudioAccessKey({ accessKey: "operator-key-1" })).toBe(false);
+
+    // A session issued while no key was configured stops working once one is
+    expect(verifyStudioSessionToken(openSession)).toBe(false);
+    const keyedSession = signStudioSessionToken();
+    expect(verifyStudioSessionToken(keyedSession)).toBe(true);
+
+    // Rotating or removing the key invalidates sessions issued under it
+    vi.stubEnv("STUDIO_ACCESS_KEY", "operator-key-2");
+    expect(verifyStudioSessionToken(keyedSession)).toBe(false);
+    vi.stubEnv("STUDIO_ACCESS_KEY", "");
+    expect(verifyStudioSessionToken(keyedSession)).toBe(false);
+    expect(verifyStudioSessionToken(openSession)).toBe(true);
   });
 });
 
@@ -90,5 +135,59 @@ describe("studioFetch", () => {
     expect(refused.status).toBe(401);
     expect((await refused.json()).requiresStudioSession).toBe(true);
     expect(failingMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the operator for the Studio access key when the session endpoint requires one", async () => {
+    const init = { method: "POST", body: JSON.stringify({ allowComment: true }) };
+    const promptMock = vi.fn(() => "  operator-key-1  ");
+    vi.stubGlobal("window", { prompt: promptMock });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json(401, { error: "session", requiresStudioSession: true }))
+      .mockResolvedValueOnce(json(401, { error: "key", requiresStudioAccessKey: true }))
+      .mockResolvedValueOnce(json(200, { success: true }))
+      .mockResolvedValueOnce(json(201, { success: true, data: { id: "share_1" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await studioFetch("/api/grids/g1/share", init);
+    expect(res.status).toBe(201);
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[1][0]).toBe(STUDIO_SESSION_ENDPOINT);
+    expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+    expect(fetchMock.mock.calls[2][0]).toBe(STUDIO_SESSION_ENDPOINT);
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ accessKey: "operator-key-1" });
+    expect(fetchMock.mock.calls[3]).toEqual(["/api/grids/g1/share", init]);
+  });
+
+  it("returns the refusal when the key prompt is dismissed, the key is wrong, or there is no window", async () => {
+    const refusal = () => json(401, { error: "session", requiresStudioSession: true });
+    const keyRequired = () => json(401, { error: "key", requiresStudioAccessKey: true });
+
+    vi.stubGlobal("window", { prompt: vi.fn(() => null) });
+    const dismissedMock = vi.fn().mockResolvedValueOnce(refusal()).mockResolvedValueOnce(keyRequired());
+    vi.stubGlobal("fetch", dismissedMock);
+    const dismissed = await studioFetch("/api/grids/g1/share", { method: "GET" });
+    expect(dismissed.status).toBe(401);
+    expect((await dismissed.json()).requiresStudioSession).toBe(true);
+    expect(dismissedMock).toHaveBeenCalledTimes(2);
+
+    vi.stubGlobal("window", { prompt: vi.fn(() => "wrong-key") });
+    const wrongMock = vi
+      .fn()
+      .mockResolvedValueOnce(refusal())
+      .mockResolvedValueOnce(keyRequired())
+      .mockResolvedValueOnce(keyRequired());
+    vi.stubGlobal("fetch", wrongMock);
+    const wrong = await studioFetch("/api/grids/g1/share", { method: "GET" });
+    expect(wrong.status).toBe(401);
+    expect(wrongMock).toHaveBeenCalledTimes(3);
+
+    vi.unstubAllGlobals();
+    const headlessMock = vi.fn().mockResolvedValueOnce(refusal()).mockResolvedValueOnce(keyRequired());
+    vi.stubGlobal("fetch", headlessMock);
+    const headless = await studioFetch("/api/grids/g1/share", { method: "GET" });
+    expect(headless.status).toBe(401);
+    expect(headlessMock).toHaveBeenCalledTimes(2);
   });
 });

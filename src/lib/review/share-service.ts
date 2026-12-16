@@ -55,7 +55,8 @@ export class ReviewAuthRequiredError extends GridRequestError {
 }
 
 /**
- * Thrown when a Studio-only frame write arrives without a share token and without a Studio session cookie.
+ * Thrown when a Studio-only request (share-link management, or a frame write without a share token)
+ * arrives without a Studio session cookie.
  */
 export class StudioSessionRequiredError extends GridRequestError {
   public readonly requiresStudioSession = true as const;
@@ -229,7 +230,17 @@ export function toReviewPayload(
   };
 }
 
-export async function createGridShareLink(gridId: string, rawBody: unknown): Promise<ShareLinkDto> {
+/**
+ * Share-link management (create, list, revoke) is Studio-only and needs the Studio session cookie:
+ * the review payload names the grid, so without this gate a reviewer on a read-only or locked link
+ * could mint a commenting link for the same grid, or list the existing links and their tokens.
+ */
+export async function createGridShareLink(
+  gridId: string,
+  rawBody: unknown,
+  req?: Request | null
+): Promise<ShareLinkDto> {
+  assertStudioSession(req);
   const parsed = CreateShareLinkRequestSchema.safeParse(rawBody ?? {});
   if (!parsed.success) {
     throw new GridRequestError(400, formatZodIssues(parsed.error));
@@ -268,7 +279,8 @@ export async function createGridShareLink(gridId: string, rawBody: unknown): Pro
   return toShareLinkDto(created);
 }
 
-export async function listGridShareLinks(gridId: string): Promise<ShareLinkDto[]> {
+export async function listGridShareLinks(gridId: string, req?: Request | null): Promise<ShareLinkDto[]> {
+  assertStudioSession(req);
   const grid = await getGridById(gridId);
   if (!grid) {
     throw new GridRequestError(404, `Grid "${gridId}" not found`);
@@ -277,7 +289,12 @@ export async function listGridShareLinks(gridId: string): Promise<ShareLinkDto[]
   return links.map(toShareLinkDto);
 }
 
-export async function revokeGridShareLink(gridId: string, shareId: string): Promise<void> {
+export async function revokeGridShareLink(
+  gridId: string,
+  shareId: string,
+  req?: Request | null
+): Promise<void> {
+  assertStudioSession(req);
   const grid = await getGridById(gridId);
   if (!grid) {
     throw new GridRequestError(404, `Grid "${gridId}" not found`);

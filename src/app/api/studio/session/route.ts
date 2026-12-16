@@ -2,19 +2,35 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   STUDIO_SESSION_COOKIE,
   buildStudioSessionCookieOptions,
+  isStudioAccessKeyRequired,
   signStudioSessionToken,
+  verifyStudioAccessKey,
 } from "@/lib/review";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+async function readAccessKey(req: Request): Promise<unknown> {
+  const body = (await req.json().catch(() => null)) as { accessKey?: unknown } | null;
+  return body && typeof body === "object" ? body.accessKey : undefined;
+}
+
 /**
- * Issues the HttpOnly Studio session cookie that frame comment and approval writes require when
- * they carry no share token. The Studio UI calls this on demand through `studioFetch`; the client
- * review page never does. There are no user accounts, so this endpoint is the one place to put
- * behind network or proxy access control when the Studio must be closed to reviewers.
+ * Issues the HttpOnly Studio session cookie that share-link management and frame comment and
+ * approval writes without a share token require. The Studio UI calls this on demand through
+ * `studioFetch`; the client review page never does.
+ *
+ * There are no user accounts. When `STUDIO_ACCESS_KEY` is set, the cookie is only issued to a
+ * caller that sends that key as `accessKey`, which is what stops a reviewer on a share link from
+ * obtaining it. When it is not set, any caller that can reach this endpoint receives the cookie.
  */
 export async function POST(req: NextRequest | Request) {
+  if (isStudioAccessKeyRequired() && !verifyStudioAccessKey(await readAccessKey(req))) {
+    return NextResponse.json(
+      { error: "A valid Studio access key is required", requiresStudioAccessKey: true },
+      { status: 401 }
+    );
+  }
   const response = NextResponse.json({ success: true }, { status: 200 });
   response.cookies.set(STUDIO_SESSION_COOKIE, signStudioSessionToken(), buildStudioSessionCookieOptions(req));
   return response;
