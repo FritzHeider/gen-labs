@@ -22,6 +22,9 @@ import {
   formatResolutionLabel,
   formatSphericalRig,
   parseVideoHandoffTags,
+  planTileComparisons,
+  type TileComparisonKind,
+  type UpscaleComparisonRow,
 } from "@/lib/grids/tile-inspector";
 import type { ApprovalStatus } from "@/lib/review/types";
 import BeforeAfterSlider from "./BeforeAfterSlider";
@@ -30,6 +33,8 @@ import type { GridSlotState } from "./GridCanvas";
 export interface TileInspectorPanelProps {
   tile: GridSlotState;
   aspectCss: string;
+  /** Stored upscale exports of this tile; a current 2K / 4K one adds the "Original vs upscale" wipe. */
+  upscales?: readonly UpscaleComparisonRow[];
   approvalStatus?: ApprovalStatus;
   canNavigatePrev?: boolean;
   canNavigateNext?: boolean;
@@ -60,11 +65,13 @@ const APPROVAL_LABELS: Record<ApprovalStatus, { label: string; style: string }> 
 
 /**
  * Per-tile Seed, Optics & Prompt Inspector panel rendered below the 3×3 canvas.
- * Integrates the interactive A/B before-after wipe slider whenever `previousImageUrl` is present.
+ * Integrates the interactive A/B wipe slider whenever the tile has a previous render or a current
+ * 2K / 4K upscale; with both, a toggle picks which pair is compared.
  */
 export default function TileInspectorPanel({
   tile,
   aspectCss,
+  upscales,
   approvalStatus = tile.approvalStatus ?? "pending",
   canNavigatePrev = true,
   canNavigateNext = true,
@@ -78,6 +85,7 @@ export default function TileInspectorPanel({
   onClose,
 }: TileInspectorPanelProps) {
   const [copiedField, setCopiedField] = useState<"seed" | "prompt" | null>(null);
+  const [comparisonKind, setComparisonKind] = useState<TileComparisonKind | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -105,7 +113,10 @@ export default function TileInspectorPanel({
 
   const resolutionLabel = formatResolutionLabel(tile.width, tile.height);
   const handoffTags = parseVideoHandoffTags(tile.videoHandoffTags);
-  const hasComparison = Boolean(tile.previousImageUrl && tile.imageUrl);
+  const comparisons = planTileComparisons(tile, upscales);
+  // The first offered wipe until the user picks one; a pick the tile stops offering falls back too
+  const comparison = comparisons.find((entry) => entry.kind === comparisonKind) ?? comparisons[0] ?? null;
+  const hasComparison = comparison !== null;
   const hasNumericSeed = typeof tile.seed === "number" && Number.isFinite(tile.seed);
   const approvalMeta = APPROVAL_LABELS[approvalStatus];
 
@@ -187,12 +198,25 @@ export default function TileInspectorPanel({
             style={{ aspectRatio: aspectCss }}
             className={`w-full relative ${hasComparison ? "min-h-[220px]" : "rounded-md overflow-hidden border border-slate-800 bg-slate-900"}`}
           >
-            {hasComparison ? (
+            {comparison ? (
               <BeforeAfterSlider
-                beforeUrl={tile.previousImageUrl!}
-                afterUrl={tile.imageUrl!}
-                beforeAlt={`Slot ${tile.frameIndex} previous render`}
-                afterAlt={`Slot ${tile.frameIndex} current render`}
+                key={comparison.kind}
+                beforeUrl={comparison.beforeUrl}
+                afterUrl={comparison.afterUrl}
+                beforeAlt={
+                  comparison.kind === "upscale"
+                    ? `Slot ${tile.frameIndex} current render`
+                    : `Slot ${tile.frameIndex} previous render`
+                }
+                afterAlt={
+                  comparison.kind === "upscale"
+                    ? `Slot ${tile.frameIndex} ${comparison.afterLabel} upscale`
+                    : `Slot ${tile.frameIndex} current render`
+                }
+                beforeLabel={comparison.beforeLabel}
+                afterLabel={comparison.afterLabel}
+                beforeImageTestId="inspector-ab-before-image"
+                afterImageTestId="inspector-ab-after-image"
                 testIdPrefix="inspector-ab"
                 showPresets={true}
               />
@@ -209,6 +233,34 @@ export default function TileInspectorPanel({
               </div>
             )}
           </div>
+
+          {comparisons.length > 1 && comparison && (
+            <div
+              role="group"
+              aria-label="Pictures to compare"
+              data-testid="inspector-ab-kind"
+              className="flex items-center gap-1 text-[11px]"
+            >
+              {comparisons.map((entry) => (
+                <button
+                  key={entry.kind}
+                  type="button"
+                  aria-pressed={entry.kind === comparison.kind}
+                  data-testid={`inspector-ab-kind-${entry.kind}`}
+                  onClick={() => setComparisonKind(entry.kind)}
+                  className={`px-2 py-0.5 rounded border cursor-pointer transition ${
+                    entry.kind === comparison.kind
+                      ? "bg-amber-500/90 border-amber-300 text-slate-950 font-semibold"
+                      : "bg-slate-900 border-slate-700 text-slate-300 hover:border-amber-400"
+                  }`}
+                >
+                  {entry.kind === "upscale"
+                    ? `Original vs ${entry.afterLabel} upscale`
+                    : "Previous vs current render"}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono px-1">
             <span>

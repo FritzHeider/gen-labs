@@ -100,6 +100,21 @@ test.describe("GridForge Studio V2 — 3D Camera Stage, Brush Inpainting, 4K Ups
     await expect(page.locator('[data-testid^="upscale-item-"]').first()).toBeVisible();
     await expect(page.getByTestId("grid-upscale-badge-4")).toHaveText("4K");
 
+    // A/B wipe between the tile and its 4K upscale (the tile was never regenerated)
+    await expect(page.getByTestId("grid-before-after-4")).toHaveAttribute("data-comparison-kind", "none");
+    await clickTileToolbarAction(page, 4, "grid-before-after-4");
+    await expect(page.getByTestId("grid-before-after-4")).toHaveAttribute("data-comparison-kind", "upscale");
+    await expect(page.getByTestId("grid-ab-4-slider")).toBeVisible();
+    await expect(page.getByTestId("grid-ab-4-before-label")).toHaveText("Original");
+    await expect(page.getByTestId("grid-ab-4-after-label")).toHaveText("4K");
+    const upscaleImg = page.getByTestId("grid-tile-upscale-image-4");
+    await expect
+      .poll(() => upscaleImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+      .toBeGreaterThan(0);
+    await expect(page.getByTestId("grid-tile-image-4")).toBeAttached();
+    await clickTileToolbarAction(page, 4, "grid-before-after-4");
+    await expect(page.getByTestId("grid-ab-4-slider")).toHaveCount(0);
+
     const derivedPromise = page.waitForResponse(
       (res) => res.url().includes("/depth-and-cutout") && res.request().method() === "POST"
     );
@@ -117,6 +132,14 @@ test.describe("GridForge Studio V2 — 3D Camera Stage, Brush Inpainting, 4K Ups
       .poll(() => cutoutImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
       .toBeGreaterThan(0);
     await expect(page.getByTestId("grid-derived-badge-4")).toHaveText("D+C");
+
+    // The tile inspector offers the same tile-vs-4K wipe
+    await clickTileToolbarAction(page, 4, "grid-inspect-4");
+    await expect(page.getByTestId("tile-inspector-panel")).toBeVisible();
+    await expect(page.getByTestId("inspector-ab-slider")).toBeVisible();
+    await expect(page.getByTestId("inspector-ab-before-label")).toHaveText("Original");
+    await expect(page.getByTestId("inspector-ab-after-label")).toHaveText("4K");
+    await expect(page.getByTestId("inspector-ab-kind")).toHaveCount(0);
 
     errors.assertNoErrors();
   });

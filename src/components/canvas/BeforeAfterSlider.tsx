@@ -10,6 +10,10 @@ export interface BeforeAfterSliderProps {
   afterUrl: string;
   beforeAlt?: string;
   afterAlt?: string;
+  /** Corner / preset label of the picture left of the divider. */
+  beforeLabel?: string;
+  /** Corner / preset label of the picture right of the divider. */
+  afterLabel?: string;
   initialSplitPercent?: number;
   compact?: boolean;
   testIdPrefix: string;
@@ -20,15 +24,19 @@ export interface BeforeAfterSliderProps {
 }
 
 /**
- * Interactive A/B wipe comparator between a tile's previous render (`beforeUrl`) and current
- * render (`afterUrl`). Supports pointer scrubbing, keyboard/range slider input, and optional
- * 0% / 50% / 100% preset buttons while isolating itself from HTML5 tile drag-reorder.
+ * Interactive A/B wipe comparator between two pictures of a tile: its previous render and its
+ * current one, or its current render and a 2K / 4K upscale (`beforeUrl` left, `afterUrl` right;
+ * `beforeLabel` / `afterLabel` name them). Supports pointer scrubbing, keyboard/range slider
+ * input, and optional 0% / 50% / 100% preset buttons while isolating itself from HTML5 tile
+ * drag-reorder.
  */
 export default function BeforeAfterSlider({
   beforeUrl,
   afterUrl,
   beforeAlt = "Before render",
   afterAlt = "After render",
+  beforeLabel = "Before",
+  afterLabel = "After",
   initialSplitPercent = 50,
   compact = false,
   testIdPrefix,
@@ -141,18 +149,20 @@ export default function BeforeAfterSlider({
 
       {/* Before / After corner labels */}
       <span
+        data-testid={`${testIdPrefix}-before-label`}
         className={`pointer-events-none absolute z-10 rounded bg-black/75 border border-amber-400/40 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-amber-200 transition-opacity ${
           compact ? "bottom-11 left-2" : "top-2 left-2"
         } ${splitPercent < 12 ? "opacity-35" : "opacity-100"}`}
       >
-        Before
+        {beforeLabel}
       </span>
       <span
+        data-testid={`${testIdPrefix}-after-label`}
         className={`pointer-events-none absolute z-10 rounded bg-black/75 border border-emerald-400/40 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-emerald-200 transition-opacity ${
           compact ? "bottom-11 right-2" : "top-2 right-2"
         } ${splitPercent > 88 ? "opacity-35" : "opacity-100"}`}
       >
-        After
+        {afterLabel}
       </span>
 
       {!showPresets && (
@@ -194,7 +204,7 @@ export default function BeforeAfterSlider({
                 : "bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-400"
             }`}
           >
-            After (0%)
+            {afterLabel} (0%)
           </button>
           <button
             type="button"
@@ -218,7 +228,7 @@ export default function BeforeAfterSlider({
                 : "bg-slate-900 border-slate-700 text-slate-300 hover:border-amber-400"
             }`}
           >
-            Before (100%)
+            {beforeLabel} (100%)
           </button>
         </div>
         <input

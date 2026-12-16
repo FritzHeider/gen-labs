@@ -47,7 +47,13 @@ import type { ApprovalStatus, FrameCommentDto } from "@/lib/review/types";
 import { clampNormalizedCoord, computeGridReviewSummary } from "@/lib/review/review-summary";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
-import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
+import {
+  findTileComparison,
+  nextTileComparisonKind,
+  parseVideoHandoffTags,
+  planTileComparisons,
+  type TileComparisonKind,
+} from "@/lib/grids/tile-inspector";
 import { QuickExportKind, requestGridExport } from "@/lib/grids/export-studio";
 import BeforeAfterSlider from "./BeforeAfterSlider";
 import TileInspectorPanel from "./TileInspectorPanel";
@@ -289,8 +295,21 @@ export default function GridCanvas({
   const [reviewByFrame, setReviewByFrame] = useState<
     Record<string, { approvalStatus: ApprovalStatus; comments: FrameCommentDto[] }>
   >({});
-  /** Frame ids of tiles currently showing the interactive A/B wipe slider. */
-  const [comparingFrames, setComparingFrames] = useState<string[]>([]);
+  /**
+   * Tiles currently showing the interactive A/B wipe slider, by frame id: "previous" wipes the
+   * render before the last change against the current one, "upscale" the tile against its 2K / 4K export.
+   */
+  const [comparingFrames, setComparingFrames] = useState<Record<string, TileComparisonKind>>({});
+  /** Shows the given wipe on a tile; null closes it. */
+  const setComparison = useCallback((frameId: string, kind: TileComparisonKind | null) => {
+    setComparingFrames((current) => {
+      const next = { ...current };
+      if (kind) next[frameId] = kind;
+      else delete next[frameId];
+      return next;
+    });
+  }, []);
+  const stopComparing = useCallback((frameId: string) => setComparison(frameId, null), [setComparison]);
   const busyRef = useRef(false);
   const dragFromRef = useRef<number | null>(null);
 
@@ -401,7 +420,7 @@ export default function GridCanvas({
     setUpscalesByFrame({});
     setDerivedByFrame({});
     setReviewByFrame({});
-    setComparingFrames([]);
+    setComparingFrames({});
   }, [gridId]);
 
   // The history list is only meaningful for a completed grid
@@ -501,7 +520,7 @@ export default function GridCanvas({
             "Could not regenerate the tile"
           );
           useGridHistoryStore.getState().recordAction(actionId);
-          setComparingFrames((ids) => ids.filter((id) => id !== frameId));
+          stopComparing(frameId);
         } catch (err: unknown) {
           setRigError(describeError(err));
         } finally {
@@ -509,7 +528,7 @@ export default function GridCanvas({
         }
       });
     },
-    [canEdit, gridId, requestLayout, runLocked]
+    [canEdit, gridId, requestLayout, runLocked, stopComparing]
   );
 
   /** Repaints the brushed region of one tile; an API error is shown in the panel and the strokes stay. */
@@ -527,7 +546,7 @@ export default function GridCanvas({
             "Could not inpaint the tile"
           );
           useGridHistoryStore.getState().recordAction(actionId);
-          setComparingFrames((ids) => ids.filter((id) => id !== frameId));
+          stopComparing(frameId);
         } catch (err: unknown) {
           setInpaintError(describeError(err));
         } finally {
@@ -535,7 +554,7 @@ export default function GridCanvas({
         }
       });
     },
-    [canEdit, gridId, requestLayout, runLocked]
+    [canEdit, gridId, requestLayout, runLocked, stopComparing]
   );
 
   /** Opens one of the tile panels (or closes it when it is open); the others close. */
@@ -1109,9 +1128,10 @@ export default function GridCanvas({
       >
         {slots.map((slot) => {
           const isDropTarget = dragFrom !== null && dragOver === slot.frameIndex && dragFrom !== slot.frameIndex;
-          const comparing = Boolean(
-            slot.id && slot.previousImageUrl && slot.imageUrl && comparingFrames.includes(slot.id)
-          );
+          const comparisons = slot.id ? planTileComparisons(slot, upscalesByFrame[slot.id] ?? []) : [];
+          // A wipe whose pictures are gone (tile regenerated, export stale) closes by itself
+          const comparison = slot.id ? findTileComparison(comparisons, comparingFrames[slot.id]) : null;
+          const comparing = comparison !== null;
           const inspectOpen = Boolean(slot.id) && slot.id === inspectFrameId;
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
           const spatialOpen = Boolean(slot.id) && slot.id === spatialFrameId;
@@ -1221,16 +1241,28 @@ export default function GridCanvas({
                     : ""
               } ${dragFrom === slot.frameIndex ? "opacity-50" : ""}`}
             >
-              {comparing && slot.previousImageUrl && slot.imageUrl ? (
+              {comparison ? (
                 <BeforeAfterSlider
+                  key={comparison.kind}
                   compact
                   testIdPrefix={`grid-ab-${slot.frameIndex}`}
-                  beforeUrl={slot.previousImageUrl}
-                  afterUrl={slot.imageUrl}
-                  beforeAlt={`Tile ${slot.frameIndex} before its last change`}
-                  afterAlt={`Tile ${slot.frameIndex}`}
-                  beforeImageTestId={`grid-tile-before-image-${slot.frameIndex}`}
-                  afterImageTestId={`grid-tile-image-${slot.frameIndex}`}
+                  beforeUrl={comparison.beforeUrl}
+                  afterUrl={comparison.afterUrl}
+                  beforeLabel={comparison.beforeLabel}
+                  afterLabel={comparison.afterLabel}
+                  {...(comparison.kind === "upscale"
+                    ? {
+                        beforeAlt: `Tile ${slot.frameIndex}`,
+                        afterAlt: `Tile ${slot.frameIndex} ${comparison.afterLabel} upscale`,
+                        beforeImageTestId: `grid-tile-image-${slot.frameIndex}`,
+                        afterImageTestId: `grid-tile-upscale-image-${slot.frameIndex}`,
+                      }
+                    : {
+                        beforeAlt: `Tile ${slot.frameIndex} before its last change`,
+                        afterAlt: `Tile ${slot.frameIndex}`,
+                        beforeImageTestId: `grid-tile-before-image-${slot.frameIndex}`,
+                        afterImageTestId: `grid-tile-image-${slot.frameIndex}`,
+                      })}
                 />
               ) : slot.imageUrl ? (
                 <img
@@ -1331,12 +1363,14 @@ export default function GridCanvas({
                   </span>
                 </div>
 
-                {/* Compact single-row hover / focus-within action toolbar; stays above tile center */}
+                {/* Compact single-row hover / focus-within action toolbar; stays above tile center.
+                    Right-aligned by ml-auto, not justify-end: a row wider than the tile (one with the
+                    A/B button) must overflow to the right, where it scrolls, never to the unreachable left. */}
                 {editable && !reviewMode && (
                   <div
                     data-testid={`grid-tile-toolbar-${slot.frameIndex}`}
                     data-no-tile-drag="true"
-                    className={`w-fit max-w-full ml-auto flex flex-nowrap items-center justify-end gap-px overflow-x-auto rounded-md bg-black/80 backdrop-blur-sm border border-slate-800/90 px-0.5 py-0.5 text-[9px] text-white transition-opacity duration-150 pointer-events-none ${
+                    className={`w-fit max-w-full ml-auto flex flex-nowrap items-center gap-px overflow-x-auto rounded-md bg-black/80 backdrop-blur-sm border border-slate-800/90 px-0.5 py-0.5 text-[9px] text-white transition-opacity duration-150 pointer-events-none ${
                       anyTileControlActive
                         ? "opacity-100"
                         : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100"
@@ -1359,18 +1393,24 @@ export default function GridCanvas({
                         <Info className="w-2.5 h-2.5" />
                       </button>
                     )}
-                    {slot.id && slot.previousImageUrl && slot.imageUrl && (
+                    {slot.id && comparisons.length > 0 && (
                       <button
                         type="button"
                         aria-pressed={comparing}
-                        title={comparing ? "Close A/B wipe comparison" : "Compare Before / After wipe slider"}
+                        title={(() => {
+                          const nextKind = nextTileComparisonKind(comparisons, comparison?.kind);
+                          const nextComparison = findTileComparison(comparisons, nextKind);
+                          if (!nextComparison) return "Close A/B wipe comparison";
+                          return nextComparison.kind === "upscale"
+                            ? `Compare the tile with its ${nextComparison.afterLabel} upscale (wipe slider)`
+                            : "Compare Before / After wipe slider";
+                        })()}
                         data-testid={`grid-before-after-${slot.frameIndex}`}
+                        data-comparison-kind={comparison?.kind ?? "none"}
                         onClick={() => {
-                          const frameId = slot.id;
-                          if (!frameId) return;
-                          setComparingFrames((ids) =>
-                            ids.includes(frameId) ? ids.filter((id) => id !== frameId) : [...ids, frameId]
-                          );
+                          if (slot.id) {
+                            setComparison(slot.id, nextTileComparisonKind(comparisons, comparison?.kind));
+                          }
                         }}
                         className={`pointer-events-auto shrink-0 rounded border px-0.5 py-[2px] text-[8px] leading-none flex items-center gap-0.5 cursor-pointer ${
                           comparing
@@ -1379,7 +1419,8 @@ export default function GridCanvas({
                         }`}
                       >
                         <ArrowLeftRight className="w-2.5 h-2.5" />
-                        A/B
+                        {/* One button for every wipe keeps the single-row toolbar inside the tile */}
+                        {comparison?.kind === "upscale" ? comparison.afterLabel : "A/B"}
                       </button>
                     )}
                     {slot.id && (
@@ -1626,6 +1667,7 @@ export default function GridCanvas({
           key={`${inspectSlot.id ?? inspectSlot.frameIndex}:${inspectSlot.imageUrl ?? ""}:${inspectSlot.previousImageUrl ?? ""}`}
           tile={inspectSlot}
           aspectCss={tileAspectCss}
+          upscales={inspectSlot.id ? upscalesByFrame[inspectSlot.id] : undefined}
           approvalStatus={inspectSlotReview?.approvalStatus ?? inspectSlot.approvalStatus ?? "pending"}
           canNavigatePrev={Boolean(prevInspectSlot?.id)}
           canNavigateNext={Boolean(nextInspectSlot?.id)}
