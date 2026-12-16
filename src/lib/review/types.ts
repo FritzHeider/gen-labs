@@ -127,7 +127,6 @@ export interface ReviewMetaDto {
   shareLinkId: string;
   projectTitle: string;
   studioBrand: string | null;
-  gridId: string;
   allowComment: boolean;
   expiresAt: string | null;
 }

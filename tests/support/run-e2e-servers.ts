@@ -1,6 +1,7 @@
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { staleBuildReason, writeBuildStamp } from "./e2e-build-fingerprint";
 import { startProviderStub } from "./provider-stub-server";
 
 const E2E_DB_URL = "file:./e2e.db";
@@ -51,10 +52,14 @@ async function main(): Promise<void> {
   removeE2eDbFiles();
   runSyncCommand("npx", ["prisma", "db", "push", "--skip-generate"], env);
 
-  const buildIdPath = path.join(process.cwd(), ".next", "BUILD_ID");
-  if (process.env.E2E_FORCE_BUILD === "1" || !fs.existsSync(buildIdPath)) {
-    console.log("[e2e] building Next.js production bundle...");
+  // `next start` serves the bundle on disk, so rebuild unless it was made from the current sources.
+  const rebuildReason = staleBuildReason(process.cwd(), env, process.env.E2E_FORCE_BUILD === "1");
+  if (rebuildReason) {
+    console.log(`[e2e] building Next.js production bundle (${rebuildReason})...`);
     runSyncCommand("npm", ["run", "build"], env);
+    writeBuildStamp(process.cwd(), env);
+  } else {
+    console.log("[e2e] reusing the Next.js production bundle: it matches the working tree");
   }
 
   let appProc: ChildProcess | null = null;

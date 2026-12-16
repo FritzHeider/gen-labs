@@ -16,6 +16,7 @@ import { POST as exportPdfRoute } from "@/app/api/grids/[gridId]/export/pdf/rout
 import { POST as exportAnimaticRoute } from "@/app/api/grids/[gridId]/export/animatic/route";
 import { GET as exportNleRoute } from "@/app/api/grids/[gridId]/export/nle/route";
 import { POST as createShareRoute } from "@/app/api/grids/[gridId]/share/route";
+import { POST as createStudioSessionRoute } from "@/app/api/studio/session/route";
 import { GET as getReviewRoute } from "@/app/api/review/[token]/route";
 import { POST as createCommentRoute } from "@/app/api/frames/[frameId]/comments/route";
 import { PATCH as patchApprovalRoute } from "@/app/api/frames/[frameId]/approval/route";
@@ -359,8 +360,26 @@ describe("Full Studio V2 Integration & 7-Preset SSE Pipeline (Task 10.1)", { tim
     expect(await fcpxmlRes.text()).toContain('<fcpxml version="1.10">');
 
     // 9. Client review share link, spatial pin-comments, and frame approval
-    const shareRes = await createShareRoute(
+    const studioSessionRes = await createStudioSessionRoute(
+      new Request("http://localhost:3000/api/studio/session", { method: "POST" })
+    );
+    expect(studioSessionRes.status).toBe(200);
+    const studioCookie = (studioSessionRes.headers.get("set-cookie") ?? "").split(";")[0];
+    expect(studioCookie).toContain("gf_studio_session=");
+
+    // Share-link management is Studio-only: refused without the session cookie
+    const anonymousShareRes = await createShareRoute(
       post(`http://localhost:3000/api/grids/${gridId}/share`, { allowComment: true }),
+      { params: Promise.resolve({ gridId }) }
+    );
+    expect(anonymousShareRes.status).toBe(401);
+
+    const shareRes = await createShareRoute(
+      new Request(`http://localhost:3000/api/grids/${gridId}/share`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", cookie: studioCookie },
+        body: JSON.stringify({ allowComment: true }),
+      }),
       { params: Promise.resolve({ gridId }) }
     );
     expect(shareRes.status).toBe(201);

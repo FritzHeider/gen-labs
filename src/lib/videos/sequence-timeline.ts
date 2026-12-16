@@ -172,3 +172,17 @@ export function formatSequenceFoleySummary(
   const clipsLabel = segmentCount === 1 ? "1 clip transition" : `${segmentCount} clip transitions`;
   return `A1 AI Foley (${durationLabel}): Auto-synthesized from ${clipsLabel}`;
 }
+
+/**
+ * The Foley prompt a re-render of a finished sequence posts: only the prompt the creator typed.
+ * A sequence's `foleyPrompt` also holds the cues synthesized from its clips, which must never be
+ * sent back: they can exceed the request limit and would freeze the old cues as a fixed override
+ * instead of being rebuilt from the re-rendered clips. Blank means "synthesize again".
+ */
+export function sequenceRerenderFoleyPrompt(sequence: {
+  generateFoleyAudio: boolean;
+  foleyPromptOverride?: string | null;
+}): string {
+  if (!sequence.generateFoleyAudio) return "";
+  return typeof sequence.foleyPromptOverride === "string" ? sequence.foleyPromptOverride.trim() : "";
+}

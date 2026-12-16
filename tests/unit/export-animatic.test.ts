@@ -3,6 +3,7 @@ import sharp from "sharp";
 import {
   computeAnimaticSize,
   escapeXml,
+  fcpxmlRelativeMediaSrc,
   formatFcpxmlTime,
   formatTimecode24,
   nleFrameClipName,
@@ -17,6 +18,8 @@ import {
   buildFcpxmlDocument,
 } from "@/lib/grids/export-animatic";
 import { VideoClipError, probeVideo, renderKenBurnsAnimatic } from "@/lib/media/video-clip";
+import { exportFileName } from "@/lib/grids/upscale-plan";
+import { firstAndLastFrameMeans, makeKenBurnsProbeImage } from "../support/ken-burns-fixture";
 
 function makeWav(durationSeconds: number): Buffer {
   const sampleRate = 8000;
@@ -80,14 +83,26 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
     expect(ultrawide.width).toBe(1280);
   });
 
-  it("generates NLE clip names and sanitizes XML and EDL strings", () => {
+  it("names NLE clips exactly as the grid ZIP names the files and sanitizes XML and EDL strings", () => {
+    // Tile clips carry the ZIP's tile name (planGridZip -> exportFileName), not a name no export writes
+    const tileName = nleFrameClipName({
+      frameIndex: 1,
+      shotType: "Establishing Wide",
+      imageUrl: "/media/grids/g1/frame_1.webp",
+    });
+    expect(tileName).toBe("01_establishing-wide_tile.webp");
+    expect(tileName).toBe(exportFileName({ slot: 1, shotType: "Establishing Wide", tier: "tile", ext: "webp" }));
+
+    // The extension follows the stored picture, as in the ZIP: query strings ignored, webp when absent
     expect(
-      nleFrameClipName({
-        frameIndex: 1,
-        shotType: "Establishing Wide",
-        imageUrl: "/media/grids/g1/frame_1.webp",
-      })
-    ).toBe("Frame_01_Establishing_Wide.webp");
+      nleFrameClipName({ frameIndex: 7, shotType: "Über Close-Up", imageUrl: "/media/grids/g1/frame_7.PNG?v=3" })
+    ).toBe("07_uber-close-up_tile.png");
+    expect(nleFrameClipName({ frameIndex: 2, shotType: "Insert", imageUrl: "/media/grids/g.1/frame_2.jpeg" })).toBe(
+      "02_insert_tile.jpeg"
+    );
+    expect(nleFrameClipName({ frameIndex: 3, shotType: "", imageUrl: "/media/grids/g.1/frame_3" })).toBe(
+      "03_frame_tile.webp"
+    );
 
     expect(
       nleFrameClipName(
@@ -105,6 +120,10 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
         }
       )
     ).toBe("05_hero-close-up_4K_face.png");
+
+    // FCPXML media sources are relative to the timeline file, never the filesystem root
+    expect(fcpxmlRelativeMediaSrc("01_establishing-wide_tile.webp")).toBe("./01_establishing-wide_tile.webp");
+    expect(fcpxmlRelativeMediaSrc("01 wide #1?.webp")).toBe("./01%20wide%20%231%3F.webp");
 
     expect(escapeXml(`AT&T <"Shot"> '1'\u0000`)).toBe("AT&amp;T &lt;&quot;Shot&quot;&gt; &apos;1&apos;");
     expect(sanitizeEdlText("Line 1\r\nLine\t2\u0007")).toBe("Line 1 Line 2");
@@ -234,11 +253,73 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
     ).rejects.toBeInstanceOf(VideoClipError);
   });
 
+  it("applies each Ken Burns move to the decoded pixels of the rendered animatic", async () => {
+    const probe = await makeKenBurnsProbeImage(640, 360);
+    const render = async (motion: Parameters<typeof renderKenBurnsAnimatic>[0][number]["motion"]) => {
+      const animatic = await renderKenBurnsAnimatic([{ imageBytes: probe, frameCount: 24, motion }], {
+        width: 320,
+        height: 180,
+      });
+      expect(animatic.frames).toBe(24);
+      const { first, last } = await firstAndLastFrameMeans(animatic.bytes);
+      return { first, last, dr: last.r - first.r, dg: last.g - first.g, db: last.b - first.b };
+    };
+
+    // Static hold: the first and the last frame are the same picture, shown whole
+    const still = await render("static");
+    expect(Math.abs(still.dr)).toBeLessThan(3);
+    expect(Math.abs(still.dg)).toBeLessThan(3);
+    expect(Math.abs(still.db)).toBeLessThan(3);
+
+    // Zooms: the centre block fills more (push in) or less (pull back) of the frame; no sideways drift
+    const pushIn = await render("push_in");
+    expect(pushIn.db).toBeGreaterThan(8);
+    expect(Math.abs(pushIn.dr)).toBeLessThan(5);
+    expect(Math.abs(pushIn.dg)).toBeLessThan(5);
+    expect(Math.abs(pushIn.first.b - still.first.b)).toBeLessThan(4);
+
+    const pullBack = await render("pull_back");
+    expect(pullBack.db).toBeLessThan(-8);
+    expect(Math.abs(pullBack.dr)).toBeLessThan(5);
+    expect(Math.abs(pullBack.last.b - still.last.b)).toBeLessThan(4);
+
+    // Pans travel along the red ramp, tilts along the green ramp, each in its own direction
+    const panRight = await render("pan_right");
+    expect(panRight.dr).toBeGreaterThan(15);
+    expect(Math.abs(panRight.dg)).toBeLessThan(5);
+
+    const panLeft = await render("pan_left");
+    expect(panLeft.dr).toBeLessThan(-15);
+    expect(Math.abs(panLeft.dg)).toBeLessThan(5);
+
+    const tiltDown = await render("tilt_down");
+    expect(tiltDown.dg).toBeGreaterThan(15);
+    expect(Math.abs(tiltDown.dr)).toBeLessThan(5);
+
+    const tiltUp = await render("tilt_up");
+    expect(tiltUp.dg).toBeLessThan(-15);
+    expect(Math.abs(tiltUp.dr)).toBeLessThan(5);
+
+    // Each segment of one render keeps its own move: a pan right then a tilt up starts on the left
+    // of the first picture and ends at the top of the second
+    const twoMoves = await renderKenBurnsAnimatic(
+      [
+        { imageBytes: probe, frameCount: 12, motion: "pan_right" },
+        { imageBytes: probe, frameCount: 12, motion: "tilt_up" },
+      ],
+      { width: 320, height: 180 }
+    );
+    const ends = await firstAndLastFrameMeans(twoMoves.bytes);
+    expect(Math.abs(ends.first.r - panRight.first.r)).toBeLessThan(4);
+    expect(Math.abs(ends.last.g - tiltUp.last.g)).toBeLessThan(4);
+    expect(ends.last.g).toBeLessThan(ends.first.g - 8);
+  });
+
   it("builds valid CMX 3600 EDL and escaped FCPXML v1.10 documents", () => {
     const entries = [
       {
         slot: 1,
-        clipName: "Frame_01_Establishing_Wide.webp",
+        clipName: "01_establishing-wide_tile.webp",
         frameCount: 60,
         shotType: "Establishing & Wide",
         focalLengthMm: 24,
@@ -247,7 +328,7 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
       },
       {
         slot: 2,
-        clipName: "Frame_02_Close_Up.webp",
+        clipName: "02_hero-close_tile.webp",
         frameCount: 60,
         shotType: 'Hero <"Close">',
         focalLengthMm: 85,
@@ -261,7 +342,7 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
     expect(edl).toContain("FCM: NON-DROP FRAME");
     expect(edl).toContain("001  AX       V     C        00:00:00:00 00:00:02:12 00:00:00:00 00:00:02:12");
     expect(edl).toContain("002  AX       V     C        00:00:00:00 00:00:02:12 00:00:02:12 00:00:05:00");
-    expect(edl).toContain("* FROM CLIP NAME: Frame_01_Establishing_Wide.webp");
+    expect(edl).toContain("* FROM CLIP NAME: 01_establishing-wide_tile.webp");
     expect(edl).toContain("* COMMENT: Shot: Establishing & Wide | Lens: 24mm f/2.8 | Cue: Slow push in with mist");
 
     const xml = buildFcpxmlDocument({
@@ -279,7 +360,10 @@ describe("Animatic planning, NLE formatters & FFmpeg Ken Burns (task 7.3)", { ti
     expect(xml).toContain('event name="A&amp;B Studio"');
     expect(xml).toContain('project name="Storm &lt;Keeper&gt; &quot;Cut&quot;"');
     expect(xml).toContain('duration="12000/2400s"');
-    expect(xml).toContain('offset="6000/2400s" name="Frame_02_Close_Up.webp" duration="6000/2400s"');
+    expect(xml).toContain('offset="6000/2400s" name="02_hero-close_tile.webp" duration="6000/2400s"');
+    expect(xml).toContain('<media-rep kind="original-media" src="./01_establishing-wide_tile.webp"/>');
+    expect(xml).toContain('<media-rep kind="original-media" src="./02_hero-close_tile.webp"/>');
+    expect(xml).not.toContain("file:///");
     expect(xml).toContain("<note>Shot: Hero &lt;&quot;Close&quot;&gt; | Lens: 85mm f/1.4 | Cue: Hold steady</note>");
   });
 });

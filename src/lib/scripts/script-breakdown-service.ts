@@ -41,6 +41,9 @@ import {
   validateAssetLockerSelection,
 } from "@/lib/grids/types";
 
+/** Largest serialized `previewedBreakdown` the API accepts (6 scenes of 9 beats fit many times over). */
+export const MAX_PREVIEWED_BREAKDOWN_CHARS = 120_000;
+
 export const ParseScriptToGridsRequestSchema = z
   .object({
     projectId: z.string().trim().min(1, "projectId is required"),
@@ -68,10 +71,38 @@ export const ParseScriptToGridsRequestSchema = z
       .min(1, "selectedSceneIndexes must list at least one scene")
       .max(6, "selectedSceneIndexes can list at most 6 scenes")
       .optional(),
+    /**
+     * The breakdown a `planOnly` call returned, sent back so generation uses exactly the scenes
+     * the user previewed. When present, Stage 1 (the breakdown LLM call) is not run again.
+     */
+    previewedBreakdown: ScriptBreakdownOutputSchema.optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
     validateAssetLockerSelection(data, ctx);
+    if (data.previewedBreakdown) {
+      if (data.planOnly) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["previewedBreakdown"],
+          message: "previewedBreakdown cannot be combined with planOnly: true",
+        });
+      }
+      if (data.previewedBreakdown.scenes.length > data.maxGrids) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["previewedBreakdown", "scenes"],
+          message: `previewedBreakdown has ${data.previewedBreakdown.scenes.length} scenes but maxGrids is ${data.maxGrids}`,
+        });
+      }
+      if (JSON.stringify(data.previewedBreakdown).length > MAX_PREVIEWED_BREAKDOWN_CHARS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["previewedBreakdown"],
+          message: `previewedBreakdown must be at most ${MAX_PREVIEWED_BREAKDOWN_CHARS} characters when serialized`,
+        });
+      }
+    }
     if (
       data.selectedSceneIndexes &&
       new Set(data.selectedSceneIndexes).size !== data.selectedSceneIndexes.length
@@ -214,35 +245,47 @@ export async function parseScriptToGrids(
     assetTokens = await resolveAssetLockerTokens(assetPresence);
   }
 
-  // 3. Stage 1: Run Script Breakdown LLM
-  const breakdownPrompt = buildScriptBreakdownPrompt({
-    scriptText: data.scriptText,
-    scriptFormat: data.scriptFormat,
-    maxGrids: data.maxGrids,
-    workflowPreset,
-    aspectRatio: data.aspectRatio,
-    colorLut,
-    assetLockerTokens: assetTokens.length > 0 ? assetTokens : undefined,
-  });
-
-  let stage1;
-  try {
-    stage1 = await generateStructuredCompletion<ScriptBreakdownOutput>({
-      systemPrompt: SCRIPT_BREAKDOWN_SYSTEM_PROMPT,
-      userPrompt: breakdownPrompt,
-      schema: ScriptBreakdownOutputSchema,
-      schemaName: "ScriptBreakdownOutput",
-      preferredProvider: options?.preferredProvider,
-      projectId: data.projectId,
-      operation: "script_breakdown",
-      fetchFn: options?.fetchFn,
-      model: options?.model,
+  // 3. Stage 1: Run Script Breakdown LLM, unless the caller sends back the breakdown it previewed.
+  // A second LLM call would return an independent breakdown, so the scenes the user ticked in the
+  // preview would be matched by index against scenes they never saw.
+  let breakdown: ScriptBreakdownOutput;
+  let stage1: ScriptBreakdownMeta | null = null;
+  if (data.previewedBreakdown) {
+    breakdown = data.previewedBreakdown;
+  } else {
+    const breakdownPrompt = buildScriptBreakdownPrompt({
+      scriptText: data.scriptText,
+      scriptFormat: data.scriptFormat,
+      maxGrids: data.maxGrids,
+      workflowPreset,
+      aspectRatio: data.aspectRatio,
+      colorLut,
+      assetLockerTokens: assetTokens.length > 0 ? assetTokens : undefined,
     });
-  } catch (error: unknown) {
-    throw aiRequestError(error, "Script breakdown");
-  }
 
-  const breakdown = stage1.data;
+    try {
+      const completion = await generateStructuredCompletion<ScriptBreakdownOutput>({
+        systemPrompt: SCRIPT_BREAKDOWN_SYSTEM_PROMPT,
+        userPrompt: breakdownPrompt,
+        schema: ScriptBreakdownOutputSchema,
+        schemaName: "ScriptBreakdownOutput",
+        preferredProvider: options?.preferredProvider,
+        projectId: data.projectId,
+        operation: "script_breakdown",
+        fetchFn: options?.fetchFn,
+        model: options?.model,
+      });
+      breakdown = completion.data;
+      stage1 = {
+        provider: completion.provider,
+        model: completion.model,
+        latencyMs: completion.latencyMs,
+        estimatedUsd: completion.estimatedUsd,
+      };
+    } catch (error: unknown) {
+      throw aiRequestError(error, "Script breakdown");
+    }
+  }
   const cappedScenes = [...breakdown.scenes]
     .sort((a, b) => a.scene_index - b.scene_index)
     .slice(0, data.maxGrids);
@@ -262,18 +305,16 @@ export async function parseScriptToGrids(
   }
 
   if (data.planOnly) {
+    if (!stage1) {
+      throw new GridRequestError(400, "previewedBreakdown cannot be combined with planOnly: true");
+    }
     return {
       planOnly: true,
       scriptTitle: breakdown.script_title,
       detectedFormat: breakdown.detected_format,
       globalContinuity: breakdown.global_continuity,
       scenes: selectedScenes,
-      meta: {
-        provider: stage1.provider,
-        model: stage1.model,
-        latencyMs: stage1.latencyMs,
-        estimatedUsd: stage1.estimatedUsd,
-      },
+      meta: stage1,
     };
   }
 
@@ -288,8 +329,10 @@ export async function parseScriptToGrids(
     usageLogIds?: string[];
   }> = [];
 
-  let totalLatencyMs = stage1.latencyMs;
-  let totalEstimatedUsd = stage1.estimatedUsd;
+  let totalLatencyMs = stage1?.latencyMs ?? 0;
+  let totalEstimatedUsd = stage1?.estimatedUsd ?? 0;
+  // With a previewed breakdown there is no Stage 1 call: report the provider that planned the grids.
+  let metaProvider: Pick<ScriptBreakdownMeta, "provider" | "model"> | null = stage1;
 
   for (const scene of selectedScenes) {
     const scenePrompt = `[${breakdown.script_title} — Scene ${scene.scene_index}: ${scene.scene_title}] ${scene.scene_summary}`;
@@ -334,6 +377,7 @@ export async function parseScriptToGrids(
       throw aiRequestError(error, `Scene ${scene.scene_index} grid planning`);
     }
 
+    metaProvider ??= { provider: planResult.provider, model: planResult.model };
     totalLatencyMs += planResult.latencyMs;
     totalEstimatedUsd += planResult.estimatedUsd;
 
@@ -356,6 +400,10 @@ export async function parseScriptToGrids(
       userPrompt: scenePrompt,
       usageLogIds: planResult.usageLogIds,
     });
+  }
+
+  if (!metaProvider) {
+    throw new GridRequestError(400, "Script breakdown produced no scenes to generate");
   }
 
   // 5. Persist ScriptBreakdown + all N GridGeneration + 9N GridFrame rows atomically
@@ -461,8 +509,8 @@ export async function parseScriptToGrids(
     totalGrids: gridsResponse.length,
     grids: gridsResponse,
     meta: {
-      provider: stage1.provider,
-      model: stage1.model,
+      provider: metaProvider.provider,
+      model: metaProvider.model,
       latencyMs: totalLatencyMs,
       estimatedUsd: Number(totalEstimatedUsd.toFixed(6)),
     },

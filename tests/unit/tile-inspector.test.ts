@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   clampSplitPercent,
+  findTileComparison,
+  nextTileComparisonKind,
+  planTileComparisons,
   computeSplitPercentFromPointer,
   formatResolutionLabel,
   formatSphericalRig,
@@ -148,6 +151,133 @@ describe("tile-inspector helpers", () => {
         previousImageUrl: "/media/grids/g1/frame_1.webp",
         status: "completed",
       });
+    });
+  });
+
+  describe("planTileComparisons", () => {
+    const TILE_URL = "/media/grids/g1/frame_4.webp";
+    const OLD_URL = "/media/grids/g1/frame_4_v1.webp";
+    const upscale = (tier: string, source: string, imageUrl: unknown, format = "png") => ({
+      resolutionTier: tier,
+      format,
+      faceEnhance: true,
+      upscaleConfigJson: JSON.stringify({
+        renderId: `render-${tier}`,
+        masterKey: `upscales/${tier}/master.png`,
+        sourceImageUrl: source,
+      }),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      imageUrl,
+    });
+
+    it("offers the tile-vs-upscale wipe for a tile that was upscaled but never regenerated", () => {
+      const comparisons = planTileComparisons({ imageUrl: TILE_URL, previousImageUrl: null }, [
+        upscale("4K", TILE_URL, "/media/upscales/frame_4_4k.png"),
+      ]);
+      expect(comparisons).toEqual([
+        {
+          kind: "upscale",
+          beforeUrl: TILE_URL,
+          afterUrl: "/media/upscales/frame_4_4k.png",
+          beforeLabel: "Original",
+          afterLabel: "4K",
+        },
+      ]);
+    });
+
+    it("offers both wipes for a regenerated tile whose current render was upscaled", () => {
+      const comparisons = planTileComparisons({ imageUrl: TILE_URL, previousImageUrl: OLD_URL }, [
+        upscale("2K", TILE_URL, "/media/upscales/frame_4_2k.png"),
+      ]);
+      expect(comparisons.map((entry) => entry.kind)).toEqual(["previous", "upscale"]);
+      expect(comparisons[0]).toMatchObject({ beforeUrl: OLD_URL, afterUrl: TILE_URL, afterLabel: "After" });
+      expect(comparisons[1]).toMatchObject({
+        beforeUrl: TILE_URL,
+        afterUrl: "/media/upscales/frame_4_2k.png",
+        afterLabel: "2K",
+      });
+    });
+
+    it("compares against the highest current tier", () => {
+      const comparisons = planTileComparisons({ imageUrl: TILE_URL }, [
+        upscale("2K", TILE_URL, "/media/upscales/frame_4_2k.png"),
+        upscale("4K", TILE_URL, "/media/upscales/frame_4_4k.jpg", "jpg"),
+        upscale("1K", TILE_URL, "/media/upscales/frame_4_1k.png"),
+      ]);
+      expect(comparisons).toHaveLength(1);
+      expect(comparisons[0]).toMatchObject({ afterUrl: "/media/upscales/frame_4_4k.jpg", afterLabel: "4K" });
+    });
+
+    it("never offers a stale export, a 1K export or a row without a stored file", () => {
+      expect(
+        planTileComparisons({ imageUrl: TILE_URL, previousImageUrl: OLD_URL }, [
+          upscale("4K", OLD_URL, "/media/upscales/frame_4_v1_4k.png"),
+          upscale("1K", TILE_URL, "/media/upscales/frame_4_1k.png"),
+          upscale("4K", TILE_URL, ""),
+          upscale("2K", TILE_URL, null),
+        ]).map((entry) => entry.kind)
+      ).toEqual(["previous"]);
+    });
+
+    it("skips a 4K row without a file in favour of a 2K row that has one", () => {
+      const comparisons = planTileComparisons({ imageUrl: TILE_URL }, [
+        upscale("4K", TILE_URL, undefined),
+        upscale("2K", TILE_URL, "/media/upscales/frame_4_2k.png"),
+      ]);
+      expect(comparisons.map((entry) => entry.afterLabel)).toEqual(["2K"]);
+    });
+
+    it("offers nothing for a tile without a picture or without anything to compare", () => {
+      expect(planTileComparisons({ imageUrl: null }, [upscale("4K", TILE_URL, "/media/u.png")])).toEqual([]);
+      expect(planTileComparisons({ imageUrl: TILE_URL })).toEqual([]);
+    });
+  });
+
+  describe("findTileComparison", () => {
+    const comparisons = planTileComparisons(
+      { imageUrl: "/media/a.webp", previousImageUrl: "/media/a_v1.webp" },
+      []
+    );
+
+    it("returns the comparison of the wanted kind", () => {
+      expect(findTileComparison(comparisons, "previous")?.beforeUrl).toBe("/media/a_v1.webp");
+    });
+
+    it("returns null when the tile no longer offers that wipe or none is wanted", () => {
+      expect(findTileComparison(comparisons, "upscale")).toBeNull();
+      expect(findTileComparison(comparisons, null)).toBeNull();
+      expect(findTileComparison(comparisons, undefined)).toBeNull();
+    });
+  });
+
+  describe("nextTileComparisonKind", () => {
+    const upscaleRow = {
+      resolutionTier: "4K",
+      format: "png",
+      faceEnhance: false,
+      upscaleConfigJson: JSON.stringify({ renderId: "r", masterKey: "m", sourceImageUrl: "/media/a.webp" }),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      imageUrl: "/media/a_4k.png",
+    };
+    const both = planTileComparisons({ imageUrl: "/media/a.webp", previousImageUrl: "/media/a_v1.webp" }, [
+      upscaleRow,
+    ]);
+    const upscaleOnly = planTileComparisons({ imageUrl: "/media/a.webp" }, [upscaleRow]);
+
+    it("steps closed, previous, upscale, closed on a tile that offers both wipes", () => {
+      expect(nextTileComparisonKind(both, null)).toBe("previous");
+      expect(nextTileComparisonKind(both, "previous")).toBe("upscale");
+      expect(nextTileComparisonKind(both, "upscale")).toBeNull();
+    });
+
+    it("toggles the only wipe of an upscaled tile that was never regenerated", () => {
+      expect(nextTileComparisonKind(upscaleOnly, undefined)).toBe("upscale");
+      expect(nextTileComparisonKind(upscaleOnly, "upscale")).toBeNull();
+    });
+
+    it("treats a wipe the tile no longer offers as closed, and offers nothing without wipes", () => {
+      expect(nextTileComparisonKind(upscaleOnly, "previous")).toBe("upscale");
+      expect(nextTileComparisonKind([], null)).toBeNull();
     });
   });
 });

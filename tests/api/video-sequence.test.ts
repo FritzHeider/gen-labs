@@ -12,6 +12,8 @@ import * as videoRepository from "@/lib/db/repositories/video-repository";
 import { gridStreamManager } from "@/lib/grids";
 import { extractFrame, probeVideo } from "@/lib/media/video-clip";
 import { waitForSequenceJob, waitForTransitionJob } from "@/lib/videos";
+import { MAX_FOLEY_PROMPT_CHARS } from "@/lib/videos/motion-plan";
+import { sequenceRerenderFoleyPrompt } from "@/lib/videos/sequence-timeline";
 import { useProviderStub } from "../support/provider-env";
 import { MEDIA_ROOT, makeCompletedGrid, post, readMedia, removeGridMedia } from "../support/grid-test-helpers";
 
@@ -251,6 +253,10 @@ describe("Multi-Clip Sequence Stitcher & AI Foley API (task 6.2)", { timeout: 24
     expect(done.foleyPrompt).toContain("[0s-5s]");
     expect(done.foleyPrompt).toContain("[5s-10s]");
     expect(done.foleyPrompt).toContain("[10s-15s]");
+    // The synthesized cues are reported as such, so a re-render never posts them back as an override
+    expect(done.foleyPromptOverride).toBeNull();
+    expect(accepted.sequence.foleyPromptOverride).toBeNull();
+    expect(sequenceRerenderFoleyPrompt(done as { generateFoleyAudio: boolean })).toBe("");
 
     const mp4Bytes = await readMedia(done.videoUrl);
     const probe = await probeVideo(mp4Bytes);
@@ -299,6 +305,55 @@ describe("Multi-Clip Sequence Stitcher & AI Foley API (task 6.2)", { timeout: 24
     expect(forcedDone.status).toBe("completed");
     expect(forcedDone.hasAudio).toBe(true);
     expect(forcedDone.foleyPrompt).toBe(
+      "Deep desert wind howling across obsidian stone with sub-bass drone"
+    );
+    expect(forced.sequence.foleyPromptOverride).toBe(
+      "Deep desert wind howling across obsidian stone with sub-bass drone"
+    );
+    expect(forcedDone.foleyPromptOverride).toBe(
+      "Deep desert wind howling across obsidian stone with sub-bass drone"
+    );
+
+    // Re-render of the auto-Foley sequence, as the panel posts it: the synthesized cues stay out of
+    // the request even when they are longer than the request limit, and are synthesized again.
+    const longCues = `[0s-5s] ${"layered desert wind, ".repeat(40)}`.trim();
+    expect(longCues.length).toBeGreaterThan(MAX_FOLEY_PROMPT_CHARS);
+    await prisma.videoSequence.update({ where: { id: seqId }, data: { foleyPrompt: longCues } });
+    const stored = (await read(seqId)).json.sequence;
+    expect(stored.foleyPrompt).toBe(longCues);
+    expect(stored.foleyPromptOverride).toBeNull();
+    const rerenderPrompt = sequenceRerenderFoleyPrompt(stored);
+    const rerendered = await start(
+      {
+        projectId,
+        frameIds: stored.frameIds,
+        durationPerClip: stored.durationPerClip,
+        pacingStyle: stored.pacingStyle,
+        motionCurve: stored.motionCurve,
+        generateFoleyAudio: stored.generateFoleyAudio,
+        ...(rerenderPrompt ? { foleyPrompt: rerenderPrompt } : {}),
+        force: true,
+      },
+      202
+    );
+    const rerenderedDone = await waitForSequence(rerendered.sequence.id);
+    expect(rerenderedDone.status).toBe("completed");
+    expect(rerenderedDone.foleyPromptOverride).toBeNull();
+    expect(rerenderedDone.foleyPrompt).toContain("[10s-15s]");
+    expect(rerenderedDone.foleyPrompt).not.toBe(longCues);
+
+    // Sequences rendered before the override was recorded are told apart by their request key
+    const stripOverride = async (id: string) => {
+      const row = await prisma.videoSequence.findUniqueOrThrow({ where: { id } });
+      const render = JSON.parse(row.renderJson) as Record<string, unknown>;
+      expect(render).toHaveProperty("foleyPromptOverride");
+      delete render.foleyPromptOverride;
+      await prisma.videoSequence.update({ where: { id }, data: { renderJson: JSON.stringify(render) } });
+    };
+    await stripOverride(rerendered.sequence.id);
+    await stripOverride(forced.sequence.id);
+    expect((await read(rerendered.sequence.id)).json.sequence.foleyPromptOverride).toBeNull();
+    expect((await read(forced.sequence.id)).json.sequence.foleyPromptOverride).toBe(
       "Deep desert wind howling across obsidian stone with sub-bass drone"
     );
   });

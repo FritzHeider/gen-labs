@@ -16,7 +16,7 @@ export async function PATCH(
   const { frameId, commentId } = await props.params;
   try {
     const body = await parseJsonBody(req, false);
-    const updated = await updateFrameComment(frameId, commentId, body);
+    const updated = await updateFrameComment(frameId, commentId, body, req);
     return NextResponse.json({ success: true, data: updated }, { status: 200 });
   } catch (error: unknown) {
     return reviewErrorResponse(error, "Update frame comment");
@@ -24,12 +24,12 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest | Request,
+  req: NextRequest | Request,
   props: { params: Promise<{ frameId: string; commentId: string }> }
 ) {
   const { frameId, commentId } = await props.params;
   try {
-    await deleteFrameComment(frameId, commentId);
+    await deleteFrameComment(frameId, commentId, req);
     return NextResponse.json({ success: true, deletedId: commentId }, { status: 200 });
   } catch (error: unknown) {
     return reviewErrorResponse(error, "Delete frame comment");

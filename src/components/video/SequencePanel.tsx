@@ -37,6 +37,7 @@ import {
   buildSequenceTimelineLayout,
   collapseAdjacentSequenceDuplicates,
   formatSequenceFoleySummary,
+  sequenceRerenderFoleyPrompt,
   moveSequenceQueueItem,
 } from "@/lib/videos/sequence-timeline";
 
@@ -69,6 +70,7 @@ interface SequenceItem {
   notes: string | null;
   generateFoleyAudio: boolean;
   foleyPrompt: string | null;
+  foleyPromptOverride: string | null;
   videoUrl: string | null;
   posterUrl: string | null;
   width: number | null;
@@ -962,7 +964,7 @@ export default function SequencePanel({
                       motionCurve: current.motionCurve ?? "preset",
                       notes: current.notes ?? "",
                       generateFoleyAudio: current.generateFoleyAudio,
-                      foleyPrompt: current.foleyPrompt ?? "",
+                      foleyPrompt: sequenceRerenderFoleyPrompt(current),
                     },
                     true
                   )
@@ -996,7 +998,10 @@ export default function SequencePanel({
 
           {current.foleyPrompt && (
             <p className="text-[11px] text-slate-400">
-              <span className="font-semibold text-slate-300">Foley Prompt:</span> {current.foleyPrompt}
+              <span className="font-semibold text-slate-300">
+                {current.foleyPromptOverride ? "Foley Prompt:" : "Foley Prompt (auto-synthesized):"}
+              </span>{" "}
+              {current.foleyPrompt}
             </p>
           )}
         </div>

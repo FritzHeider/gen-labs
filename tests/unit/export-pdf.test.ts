@@ -109,5 +109,43 @@ describe("PDF Export helpers & schemas (task 7.2)", () => {
     expect(meta.format).toBe("png");
     expect(meta.width).toBeGreaterThan(480);
     expect(meta.height).toBeGreaterThan(200);
+
+    // The logo box sits 16px / 19px inside the slate header (24px sheet padding), 72px square
+    const pixelAt = async (sheet: Buffer, left: number, top: number): Promise<number[]> => {
+      const { data } = await sharp(sheet)
+        .extract({ left, top, width: 1, height: 1 })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      return [...data];
+    };
+    const boxLeft = 24 + 16;
+    const boxTop = 24 + 19;
+    for (const [dx, dy] of [
+      [2, 2],
+      [36, 36],
+      [69, 69],
+    ]) {
+      expect(await pixelAt(pngOut, boxLeft + dx, boxTop + dy)).toEqual([0, 220, 255]);
+    }
+    // Just outside the box the header keeps its slate fill
+    expect(await pixelAt(pngOut, boxLeft + 36, boxTop - 6)).toEqual([0x14, 0x18, 0x24]);
+
+    // The same sheet without a logo has plain slate where the logo would be
+    const noLogoOut = await generateContactSheet([tile, tile, tile], {
+      columns: 3,
+      rows: 1,
+      format: "png",
+      header: {
+        studioBrand: "APEX PICTURES",
+        projectTitle: "LOGO TEST",
+        director: "A. Director",
+        aspectRatio: "16:9",
+        gridId: "GRID-LOGO-1",
+      },
+    });
+    const noLogoMeta = await sharp(noLogoOut).metadata();
+    expect([noLogoMeta.width, noLogoMeta.height]).toEqual([meta.width, meta.height]);
+    expect(await pixelAt(noLogoOut, boxLeft + 36, boxTop + 36)).toEqual([0x14, 0x18, 0x24]);
   });
 });

@@ -30,6 +30,7 @@ import {
   quantizeDurationToFrames,
 } from "@/lib/grids/animatic-plan";
 import {
+  buildAnimaticFrameOverrides,
   buildNleExportUrl,
   buildNlePreviewEntries,
   readExportError,
@@ -91,6 +92,7 @@ export default function ExportAnimaticModal({
   const [copiedNle, setCopiedNle] = useState(false);
   const audioFileRef = useRef<HTMLInputElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
+  const activeGridIdRef = useRef<string | null>(gridId);
 
   useEffect(() => {
     if (!open) return;
@@ -100,6 +102,23 @@ export default function ExportAnimaticModal({
     if (defaultProjectTitle) setProjectTitle(defaultProjectTitle);
     setSelectedFrames(orderedSlotIndexes.length > 0 ? orderedSlotIndexes : [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   }, [open, defaultProjectTitle, orderedSlotIndexes]);
+
+  // The rendered preview, per-frame moves and audio belong to one grid: drop them when another grid is shown
+  useEffect(() => {
+    activeGridIdRef.current = gridId;
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewVideoUrl(null);
+    setFrameMotions({});
+    setAudioMode("none");
+    setFoleyPrompt("");
+    setAudioUrl("");
+    if (audioFileRef.current) audioFileRef.current.value = "";
+    setInspectedNle(null);
+    setError(null);
+  }, [gridId]);
 
   useEffect(() => {
     return () => {
@@ -191,9 +210,7 @@ export default function ExportAnimaticModal({
     setBusyMode("mp4");
     setError(null);
     try {
-      const overrides = selectedFrames
-        .filter((idx) => frameMotions[idx] && frameMotions[idx] !== defaultMotion)
-        .map((idx) => ({ frameIndex: idx, motion: frameMotions[idx] }));
+      const overrides = buildAnimaticFrameOverrides(selectedFrames, frameMotions, defaultMotion);
 
       const payload: Record<string, unknown> = {
         frameIndexes: selectedFrames,
@@ -218,6 +235,9 @@ export default function ExportAnimaticModal({
       });
       triggerBlobDownload(result.blob, result.fileName);
 
+      // The grid was switched while this render ran: its MP4 is not a preview of the grid now shown
+      if (activeGridIdRef.current !== gridId) return;
+
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
@@ -225,6 +245,7 @@ export default function ExportAnimaticModal({
       previewUrlRef.current = nextPreviewUrl;
       setPreviewVideoUrl(nextPreviewUrl);
     } catch (err: unknown) {
+      if (activeGridIdRef.current !== gridId) return;
       setError(err instanceof Error ? err.message : "Failed to render Ken Burns animatic");
     } finally {
       setBusyMode(null);

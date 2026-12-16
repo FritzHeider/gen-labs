@@ -496,6 +496,21 @@ export default function SpatialCameraModal({
     };
   }, [open, gridId, aspectCss, webglFailed]);
 
+  // Wheel zooms the stage view. React registers wheel listeners as passive, where preventDefault is
+  // refused (and logged as an error), so the page would scroll behind the modal: listen natively.
+  useEffect(() => {
+    if (!open || !gridId) return;
+    const container = viewportRef.current;
+    if (!container) return;
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const nextDist = observerRef.current.distance + event.deltaY * 0.006;
+      observerRef.current.distance = Math.min(13, Math.max(4.2, nextDist));
+    };
+    container.addEventListener("wheel", handleWheel, { passive: false });
+    return () => container.removeEventListener("wheel", handleWheel);
+  }, [open, gridId]);
+
   // Load or swap central subject proxy plane texture when active tile image changes
   useEffect(() => {
     if (!open || webglFailed) return;
@@ -632,12 +647,6 @@ export default function SpatialCameraModal({
     if (!drag.moved && drag.hitFrameIndex !== null && drag.hitFrameIndex !== activeFrameIndex) {
       selectSlot(drag.hitFrameIndex);
     }
-  };
-
-  const handleViewportWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const nextDist = observerRef.current.distance + event.deltaY * 0.006;
-    observerRef.current.distance = Math.min(13, Math.max(4.2, nextDist));
   };
 
   const handleCanvasKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -778,7 +787,6 @@ export default function SpatialCameraModal({
               onPointerMove={handleViewportPointerMove}
               onPointerUp={handleViewportPointerUp}
               onPointerCancel={handleViewportPointerUp}
-              onWheel={handleViewportWheel}
               onKeyDown={handleCanvasKeyDown}
               onContextMenu={(event) => event.preventDefault()}
               className="relative w-full h-[340px] sm:h-[420px] lg:h-[500px] select-none touch-none cursor-grab active:cursor-grabbing focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"

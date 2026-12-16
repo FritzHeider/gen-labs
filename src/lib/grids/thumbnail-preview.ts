@@ -517,14 +517,18 @@ export function estimateHeadlineBoxNormalized(input: {
   const normWidth = clamp01(boxWidthPx / refWidth);
   const normHeight = clamp01(boxHeightPx / refHeight);
 
+  // The headline is rendered centred on (x, y) inside an overflow-hidden stage, so any part
+  // past an edge is clipped away. Clip all four edges; never shift the box back into the stage.
   const left = clamp01(input.x - normWidth / 2);
   const top = clamp01(input.y - normHeight / 2);
+  const right = clamp01(input.x + normWidth / 2);
+  const bottom = clamp01(input.y + normHeight / 2);
 
   return {
     x: left,
     y: top,
-    width: Math.min(normWidth, 1 - left),
-    height: Math.min(normHeight, 1 - top),
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
   };
 }
 

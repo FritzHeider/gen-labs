@@ -119,6 +119,12 @@ export interface SequenceRender {
   hasAudio?: boolean;
   bytes?: number;
   foleyMeta?: SequenceFoleyMeta;
+  /**
+   * The Foley prompt the caller asked for, or null when the cues are synthesized from the clips.
+   * The row's `foleyPrompt` column holds the prompt that was actually sent to the audio model, so
+   * it cannot tell the two apart. Missing on sequences rendered before this field was recorded.
+   */
+  foleyPromptOverride?: string | null;
   progress?: SequenceProgress;
   error?: string;
 }
@@ -135,7 +141,10 @@ export interface SequenceDto {
   motionCurve: MotionCurve | null;
   notes: string | null;
   generateFoleyAudio: boolean;
+  /** The prompt sent to the audio model: the caller's override, or the cues synthesized from the clips. */
   foleyPrompt: string | null;
+  /** The caller's own Foley prompt, or null when `foleyPrompt` was synthesized. Only this may be sent back as `foleyPrompt`. */
+  foleyPromptOverride: string | null;
   videoUrl: string | null;
   posterUrl: string | null;
   width: number | null;
@@ -276,6 +285,32 @@ async function loadFrameImageMap(rows: readonly SequenceRowLike[]): Promise<Map<
   return new Map(frames.map((frame) => [frame.id, frame.imageUrl]));
 }
 
+/**
+ * The Foley prompt the caller supplied for this sequence, or null when the stored prompt was
+ * synthesized from the clips. Sequences rendered before the override was recorded are resolved
+ * from their request key, which was computed from the caller's prompt and nothing else.
+ */
+function callerFoleyPrompt(row: SequenceRowLike, render: SequenceRender): string | null {
+  if (!row.generateFoleyAudio) return null;
+  if (render.foleyPromptOverride !== undefined) {
+    return typeof render.foleyPromptOverride === "string" && render.foleyPromptOverride.trim()
+      ? render.foleyPromptOverride.trim()
+      : null;
+  }
+  const stored = row.foleyPrompt?.trim();
+  if (!stored || !render.requestKey || !Array.isArray(render.sourceFrameImageUrls)) return null;
+  const keyWithStoredPrompt = sequenceRequestKey({
+    frameImageUrls: render.sourceFrameImageUrls,
+    durationPerClip: row.durationPerClip,
+    preset: row.pacingStyle as MotionPresetKey,
+    motionCurve: render.motionCurve,
+    notes: render.notes,
+    generateFoleyAudio: true,
+    foleyPrompt: stored,
+  });
+  return keyWithStoredPrompt === render.requestKey ? stored : null;
+}
+
 function toDto(row: SequenceRowLike, frameImageMap: Map<string, string>): SequenceDto {
   const frameIds = parseStringArray(row.frameIdsJson);
   const transitionIds = parseStringArray(row.transitionIdsJson);
@@ -295,6 +330,7 @@ function toDto(row: SequenceRowLike, frameImageMap: Map<string, string>): Sequen
     notes: render.notes ?? null,
     generateFoleyAudio: row.generateFoleyAudio,
     foleyPrompt: row.foleyPrompt ?? null,
+    foleyPromptOverride: callerFoleyPrompt(row, render),
     videoUrl: completed && row.videoUrl ? row.videoUrl : null,
     posterUrl: completed ? (render.posterUrl ?? null) : null,
     width: render.width ?? null,
@@ -668,6 +704,7 @@ export async function createSequence(
       sourceFrameImageUrls,
       ...(body.motionCurve ? { motionCurve: body.motionCurve } : {}),
       ...(body.notes ? { notes: body.notes } : {}),
+      foleyPromptOverride: body.generateFoleyAudio ? (body.foleyPrompt?.trim() || null) : null,
       progress: {
         totalClips: body.frameIds.length - 1,
         completedClips: 0,

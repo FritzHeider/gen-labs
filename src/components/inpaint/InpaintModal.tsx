@@ -1,7 +1,7 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   AlertCircle,
   Brush,
@@ -21,6 +21,11 @@ import {
 import type { GridSlotState } from "@/components/canvas/GridCanvas";
 import type { DerivedState } from "@/components/canvas/UpscalePanel";
 import type { DerivedOutput } from "@/lib/grids/derived-plan";
+import {
+  createDerivedInspectorReducer,
+  createDerivedInspectorState,
+  derivedTargetKey,
+} from "@/lib/grids/derived-inspector";
 import {
   INPAINT_BLUR_DEFAULT_PX,
   INPAINT_BLUR_MAX_PX,
@@ -81,6 +86,9 @@ const CHECKERBOARD_STYLE: React.CSSProperties = {
   backgroundImage: "repeating-conic-gradient(#94a3b8 0% 25%, #e2e8f0 0% 50%)",
   backgroundSize: "16px 16px",
 };
+
+const EMPTY_DERIVED: DerivedState = { depth: null, cutout: null };
+const derivedInspectorReducer = createDerivedInspectorReducer<DerivedState>(EMPTY_DERIVED);
 
 function readDerivedState(json: unknown): DerivedState {
   const body = (json && typeof json === "object" ? json : {}) as Record<string, unknown>;
@@ -155,10 +163,11 @@ export default function InpaintModal({
   const [inpaintNotice, setInpaintNotice] = useState<string | null>(null);
 
   // Derived Depth & Cutout Inspector state
-  const [derived, setDerived] = useState<DerivedState>({ depth: null, cutout: null });
-  const [derivedLoading, setDerivedLoading] = useState<boolean>(false);
-  const [derivedBusy, setDerivedBusy] = useState<boolean>(false);
-  const [derivedError, setDerivedError] = useState<string | null>(null);
+  const [derivedInspector, dispatchDerived] = useReducer(
+    derivedInspectorReducer,
+    EMPTY_DERIVED,
+    createDerivedInspectorState
+  );
 
   // 2.5D Depth-Parallax state
   const [tilt, setTilt] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -175,7 +184,8 @@ export default function InpaintModal({
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
   const prevBusyRef = useRef<boolean>(false);
-  const derivedRequestGenRef = useRef<number>(0);
+  const derivedLoadIdRef = useRef<number>(0);
+  const derivedTargetRef = useRef<string | null>(null);
 
   const activeSlot = useMemo(
     () => slots.find((slot) => slot.frameIndex === activeFrameIndex) ?? slots[0],
@@ -243,15 +253,25 @@ export default function InpaintModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  // Depth & cutout outputs belong to one tile holding one picture. The inspector state is
+  // keyed on that pair, so a tile switch, a reopen or an inpaint can never leave another
+  // tile's outputs (or a stuck busy flag) behind.
+  const derivedTarget = open ? derivedTargetKey(activeSlotId, activeImageUrl) : null;
+  derivedTargetRef.current = derivedTarget;
+  // Outputs that are still held for a previous target must not be rendered for this one
+  // during the single render before the load effect clears them.
+  const derivedIsCurrent = derivedInspector.target === derivedTarget;
+  const derived = derivedIsCurrent ? derivedInspector.derived : EMPTY_DERIVED;
+  const derivedLoading = derivedIsCurrent ? derivedInspector.loading : derivedTarget !== null;
+  const derivedError = derivedIsCurrent ? derivedInspector.error : null;
+  const derivedBusy = derivedInspector.busy;
+  const derivedReloadNonce = derivedInspector.reloadNonce;
+
   // Load depth & cutout status for the active frame
   useEffect(() => {
-    if (!open || !activeSlotId) {
-      setDerived({ depth: null, cutout: null });
-      return;
-    }
-    const gen = ++derivedRequestGenRef.current;
-    setDerivedLoading(true);
-    setDerivedError(null);
+    const loadId = ++derivedLoadIdRef.current;
+    dispatchDerived({ type: "load-started", target: derivedTarget, loadId });
+    if (!derivedTarget || !activeSlotId) return;
 
     void (async () => {
       try {
@@ -260,20 +280,16 @@ export default function InpaintModal({
           throw new Error(await readErrorMessage(res, "Could not load depth map and cutout"));
         }
         const json: unknown = await res.json();
-        if (derivedRequestGenRef.current === gen) {
-          setDerived(readDerivedState(json));
-        }
+        dispatchDerived({ type: "load-succeeded", loadId, derived: readDerivedState(json) });
       } catch (err: unknown) {
-        if (derivedRequestGenRef.current === gen) {
-          setDerivedError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (derivedRequestGenRef.current === gen) {
-          setDerivedLoading(false);
-        }
+        dispatchDerived({
+          type: "load-failed",
+          loadId,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
     })();
-  }, [open, activeSlotId, activeImageUrl]);
+  }, [derivedTarget, activeSlotId, derivedReloadNonce]);
 
   // Build offscreen RGB + Depth buffers whenever both tile image and depth map are available
   const depthUrl = derived.depth?.url ?? null;
@@ -479,11 +495,12 @@ export default function InpaintModal({
 
   const extractDerivedOutputs = useCallback(
     async (outputs: DerivedOutput[]): Promise<DerivedState | null> => {
-      if (!activeSlotId || derivedBusy || outputs.length === 0) return null;
-      const gen = derivedRequestGenRef.current;
-      setDerivedBusy(true);
-      setDerivedError(null);
+      if (!activeSlotId || !derivedTarget || derivedBusy || outputs.length === 0) return null;
+      const target = derivedTarget;
+      dispatchDerived({ type: "extract-started" });
 
+      let stored: DerivedState | null = null;
+      let failure: string | null = null;
       try {
         const res = await fetch(`/api/frames/${encodeURIComponent(activeSlotId)}/depth-and-cutout`, {
           method: "POST",
@@ -498,40 +515,35 @@ export default function InpaintModal({
           // Handled via status error below
         }
 
-        if (derivedRequestGenRef.current !== gen) return null;
         const body = (json && typeof json === "object" ? json : {}) as Record<string, unknown>;
-        const responseState = readDerivedState(body);
         if ("depth" in body || "cutout" in body) {
-          setDerived((current) => ({
-            depth: responseState.depth ?? current.depth,
-            cutout: responseState.cutout ?? current.cutout,
-          }));
-          onDerivedUpdated?.();
+          stored = readDerivedState(body);
         }
-
         if (!res.ok) {
-          throw new Error(
-            typeof body.error === "string" ? body.error : `Could not extract depth and cutout (HTTP ${res.status})`
-          );
+          failure =
+            typeof body.error === "string" ? body.error : `Could not extract depth and cutout (HTTP ${res.status})`;
         }
-
-        return responseState;
       } catch (err: unknown) {
-        if (derivedRequestGenRef.current === gen) {
-          setDerivedError(err instanceof Error ? err.message : String(err));
-        }
-        return null;
-      } finally {
-        if (derivedRequestGenRef.current === gen) {
-          setDerivedBusy(false);
-        }
+        failure = err instanceof Error ? err.message : String(err);
       }
+
+      // Always settle: the busy flag is released even when the user has moved to another
+      // tile, and the reducer only shows the outputs if their tile is still on screen.
+      dispatchDerived({ type: "extract-settled", target, derived: stored, error: failure });
+      if (stored) {
+        // The outputs are stored server-side whichever tile is shown now; keep badges in sync.
+        onDerivedUpdated?.();
+      }
+      if (failure !== null || derivedTargetRef.current !== target) return null;
+      return stored ?? EMPTY_DERIVED;
     },
-    [activeSlotId, derivedBusy, onDerivedUpdated]
+    [activeSlotId, derivedTarget, derivedBusy, onDerivedUpdated]
   );
 
   const handleOneClickCutoutDownload = async () => {
-    if (derivedBusy) return;
+    // While the tile's status is still loading it is unknown whether a cutout already
+    // exists, so neither download nor a fresh (billed) extraction is started yet.
+    if (derivedBusy || derivedLoading) return;
     if (derived.cutout) {
       triggerFileDownload(derived.cutout.url, derived.cutout.fileName);
       return;
@@ -1103,7 +1115,7 @@ export default function InpaintModal({
                 </span>
                 <button
                   type="button"
-                  disabled={derivedBusy || !activeSlotId}
+                  disabled={derivedBusy || derivedLoading || !activeSlotId}
                   data-testid="inpaint-cutout-oneclick"
                   onClick={() => void handleOneClickCutoutDownload()}
                   className="px-2.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"

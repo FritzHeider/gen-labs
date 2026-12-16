@@ -3,12 +3,15 @@ import fs from "node:fs";
 import sharp from "sharp";
 import { POST as exportAnimaticRoute } from "@/app/api/grids/[gridId]/export/animatic/route";
 import { GET as exportNleRoute } from "@/app/api/grids/[gridId]/export/nle/route";
+import { GET as zipRoute } from "@/app/api/grids/[gridId]/download-zip/route";
 import { prisma, createProject } from "@/lib/db";
 import { gridStreamManager } from "@/lib/grids";
 import { probeVideo } from "@/lib/media/video-clip";
 import { getCircuitBreaker } from "@/lib/ai/providers/registry";
 import { useProviderStub } from "../support/provider-env";
 import { makeCompletedGrid, post, removeGridMedia, fileOf } from "../support/grid-test-helpers";
+import { firstAndLastFrameMeans, makeKenBurnsProbeImage } from "../support/ken-burns-fixture";
+import { readZip } from "../support/zip-reader";
 
 let projectId: string;
 
@@ -21,6 +24,16 @@ const callNle = (gridId: string, query = "") =>
   exportNleRoute(new Request(`http://localhost:3000/api/grids/${gridId}/export/nle${query}`), {
     params: Promise.resolve({ gridId }),
   });
+
+/** Names of the pictures in the grid's ZIP download for one include mode. */
+async function zipPictureNames(gridId: string, include: "tiles" | "best"): Promise<string[]> {
+  const res = await zipRoute(
+    new Request(`http://localhost:3000/api/grids/${gridId}/download-zip?include=${include}`),
+    { params: Promise.resolve({ gridId }) }
+  );
+  expect(res.status).toBe(200);
+  return readZip(Buffer.from(await res.arrayBuffer())).map((entry) => entry.name);
+}
 
 function makeWavDataUrl(durationSeconds: number): string {
   const sampleRate = 8000;
@@ -100,7 +113,7 @@ describe("Ken Burns Animatic & NLE Timecode Export API (task 7.3)", { timeout: 1
       frameIndexes: [9, 1, 5],
       durationPerFrame: 1,
       defaultMotion: "pan_right",
-      frameOverrides: [{ frameIndex: 5, durationSeconds: 2, motion: "zoom" in {} ? "push_in" : "pull_back" }],
+      frameOverrides: [{ frameIndex: 5, durationSeconds: 2, motion: "pull_back" }],
       resolution: "1080p",
       generateFoleyAudio: true,
     });
@@ -134,6 +147,48 @@ describe("Ken Burns Animatic & NLE Timecode Export API (task 7.3)", { timeout: 1
     expect(stub().requests.filter((r) => /mmaudio/i.test(r.path))).toHaveLength(0);
   });
 
+  it("renders the default move, per-frame overrides and auto motion cues into the MP4 pixels", async () => {
+    const grid = await makeCompletedGrid(projectId);
+    const frame1 = grid.frames.find((frame) => frame.frameIndex === 1)!;
+    // A picture whose channel means show pans (red), tilts (green) and zooms (blue)
+    await fs.promises.writeFile(fileOf(frame1.imageUrl), await makeKenBurnsProbeImage(640, 360, "webp"));
+
+    const renderFrame1 = async (body: Record<string, unknown>) => {
+      const res = await callAnimatic(grid.id, { frameIndexes: [1], durationPerFrame: 1, ...body });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-animatic-frames")).toBe("24");
+      const { first, last } = await firstAndLastFrameMeans(Buffer.from(await res.arrayBuffer()));
+      return { dr: last.r - first.r, dg: last.g - first.g, db: last.b - first.b };
+    };
+
+    // defaultMotion reaches the renderer
+    const still = await renderFrame1({ defaultMotion: "static" });
+    expect(Math.abs(still.dr)).toBeLessThan(3);
+    expect(Math.abs(still.dg)).toBeLessThan(3);
+    expect(Math.abs(still.db)).toBeLessThan(3);
+
+    const panRight = await renderFrame1({ defaultMotion: "pan_right" });
+    expect(panRight.dr).toBeGreaterThan(15);
+    expect(Math.abs(panRight.dg)).toBeLessThan(5);
+
+    // A per-frame override wins over the default
+    const tiltOverride = await renderFrame1({
+      defaultMotion: "pan_right",
+      frameOverrides: [{ frameIndex: 1, motion: "tilt_down" }],
+    });
+    expect(tiltOverride.dg).toBeGreaterThan(15);
+    expect(Math.abs(tiltOverride.dr)).toBeLessThan(5);
+
+    // "auto" follows the frame's motion cue
+    await prisma.gridFrame.update({ where: { id: frame1.id }, data: { animaticMotionCue: "Slow pull back reveal" } });
+    const autoPullBack = await renderFrame1({ defaultMotion: "auto" });
+    expect(autoPullBack.db).toBeLessThan(-8);
+
+    await prisma.gridFrame.update({ where: { id: frame1.id }, data: { animaticMotionCue: "Track left along facade" } });
+    const autoPanLeft = await renderFrame1({});
+    expect(autoPanLeft.dr).toBeLessThan(-15);
+  });
+
   it("exports CMX 3600 .edl and FCPXML v1.10 timelines with 24fps timecodes and mediaSource=best", async () => {
     const grid = await makeCompletedGrid(projectId);
     const frame1 = grid.frames[0];
@@ -164,7 +219,15 @@ describe("Ken Burns Animatic & NLE Timecode Export API (task 7.3)", { timeout: 1
     expect(edlText).toContain("FCM: NON-DROP FRAME");
     expect(edlText).toContain("001  AX       V     C        00:00:00:00 00:00:02:12 00:00:00:00 00:00:02:12");
     expect(edlText).toContain("009  AX       V     C        00:00:00:00 00:00:02:12 00:00:20:00 00:00:22:12");
-    expect(edlText).toContain("* FROM CLIP NAME: Frame_01_");
+
+    // Every EDL event names a file the tiles ZIP really contains, so the clips relink without renaming
+    const edlClipNames = [...edlText.matchAll(/^\* FROM CLIP NAME: (.+)$/gm)].map((match) => match[1]);
+    const tileZipNames = await zipPictureNames(grid.id, "tiles");
+    expect(edlClipNames).toHaveLength(9);
+    expect(edlClipNames[0]).toMatch(/^01_[a-z0-9-]+_tile\.webp$/);
+    for (const clipName of edlClipNames) {
+      expect(tileZipNames).toContain(clipName);
+    }
 
     const xmlRes = await callNle(
       grid.id,
@@ -181,9 +244,24 @@ describe("Ken Burns Animatic & NLE Timecode Export API (task 7.3)", { timeout: 1
     expect(xmlText).toContain('frameDuration="100/2400s" width="1920" height="1080"');
     expect(xmlText).toContain('duration="18000/2400s"'); // 3 * 60 = 180 frames -> 18000/2400s
     expect(xmlText).toContain("_4K.png"); // frame 1 picked best upscale
-    expect(xmlText).toContain("Frame_05_");
-    expect(xmlText).toContain("Frame_09_");
-    expect(xmlText).not.toContain("Frame_02_");
+
+    // mediaSource=best: every asset is a file of the "best" ZIP (upscale where one exists, else the
+    // tile), referenced relative to the timeline file rather than at the filesystem root
+    const assetNames = [...xmlText.matchAll(/<asset id="[^"]+" name="([^"]+)"/g)].map((match) => match[1]);
+    const assetSources = [...xmlText.matchAll(/<media-rep kind="original-media" src="([^"]+)"\/>/g)].map(
+      (match) => match[1]
+    );
+    const bestZipNames = await zipPictureNames(grid.id, "best");
+    expect(assetNames).toHaveLength(3);
+    expect(assetNames[0]).toMatch(/^01_[a-z0-9-]+_4K\.png$/);
+    expect(assetNames[1]).toMatch(/^05_[a-z0-9-]+_tile\.webp$/);
+    expect(assetNames[2]).toMatch(/^09_[a-z0-9-]+_tile\.webp$/);
+    for (const assetName of assetNames) {
+      expect(bestZipNames).toContain(assetName);
+    }
+    expect(assetSources).toEqual(assetNames.map((name) => `./${name}`));
+    expect(xmlText).not.toContain("file:///");
+    expect(xmlText).not.toContain("Frame_");
   });
 
   it("returns 400, 404, 409, 422, 502, and 503 on invalid requests and error paths", async () => {

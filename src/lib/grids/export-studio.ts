@@ -135,6 +135,27 @@ export function buildNlePreviewEntries(
   });
 }
 
+/**
+ * Per-frame motion overrides to send with `POST /api/grids/[gridId]/export/animatic` so the MP4
+ * renders the moves `buildNlePreviewEntries` shows. A frame left on (or set back to)
+ * "Use Default / Auto" follows the default move, so it is never sent: the server reads an
+ * explicit `"auto"` override as "pick from this frame's motion cue", which would bypass a
+ * non-auto default. A frame whose move equals the default needs no override either.
+ */
+export function buildAnimaticFrameOverrides(
+  selectedFrameIndexes: readonly number[],
+  frameMotions: Readonly<Record<number, KenBurnsMotion>>,
+  defaultMotion: KenBurnsMotion
+): Array<{ frameIndex: number; motion: KenBurnsMotion }> {
+  const overrides: Array<{ frameIndex: number; motion: KenBurnsMotion }> = [];
+  for (const frameIndex of selectedFrameIndexes) {
+    const motion = frameMotions[frameIndex];
+    if (!motion || motion === "auto" || motion === defaultMotion) continue;
+    overrides.push({ frameIndex, motion });
+  }
+  return overrides;
+}
+
 /** Builds the deterministic URL for `GET /api/grids/[gridId]/export/nle`. */
 export function buildNleExportUrl(gridId: string, options: NleExportUrlOptions): string {
   const params = new URLSearchParams({
