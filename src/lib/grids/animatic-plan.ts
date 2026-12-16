@@ -113,29 +113,23 @@ export function sanitizeEdlText(value: string): string {
     .trim();
 }
 
-function shotSlugUnderscore(shotType: string | null | undefined): string {
-  const cleaned = (shotType ?? "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^A-Za-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 48)
-    .replace(/_+$/g, "");
-  return cleaned || "Shot";
-}
-
-function extensionFromUrl(url: string): string {
+/**
+ * Extension of a stored picture URL exactly as the tiles ZIP derives it (`planGridZip`): the lower-cased
+ * suffix after the last dot of the file name, `webp` when there is none.
+ */
+function tileExtensionFromUrl(url: string): string {
   const pathPart = url.split(/[?#]/)[0] ?? "";
-  const match = pathPart.match(/\.([a-z0-9]{2,5})$/i);
-  if (!match) return "webp";
-  const ext = match[1].toLowerCase();
-  return ext === "jpeg" ? "jpg" : ext;
+  const baseName = pathPart.slice(pathPart.lastIndexOf("/") + 1);
+  const dot = baseName.lastIndexOf(".");
+  if (dot <= 0) return "webp";
+  return baseName.slice(dot + 1).toLowerCase() || "webp";
 }
 
 /**
- * Generates an NLE-friendly clip filename for a storyboard frame.
- * When `bestUpscale` is provided (from `mediaSource="best"`), uses the upscale export naming convention;
- * otherwise builds `Frame_01_<Shot_Slug>.<ext>`.
+ * Clip filename an NLE timeline references for a storyboard frame. It is always the name the grid
+ * ZIP download gives that picture (`exportFileName`), so the timeline relinks against an unpacked
+ * ZIP without renaming: with `bestUpscale` (from `mediaSource="best"`) the upscale name, e.g.
+ * `05_hero-close-up_4K_face.png`; otherwise the tile name, e.g. `01_establishing-wide_tile.webp`.
  */
 export function nleFrameClipName(
   frame: { frameIndex: number; shotType: string; imageUrl: string },
@@ -147,13 +141,23 @@ export function nleFrameClipName(
       shotType: frame.shotType,
       tier: bestUpscale.resolutionTier as UpscaleTier,
       faceEnhance: bestUpscale.faceEnhance,
-      ext: bestUpscale.format === "jpeg" ? "jpg" : bestUpscale.format,
+      ext: bestUpscale.format,
     });
   }
-  const slot2 = String(Math.max(1, Math.trunc(frame.frameIndex))).padStart(2, "0");
-  const slug = shotSlugUnderscore(frame.shotType);
-  const ext = extensionFromUrl(frame.imageUrl);
-  return `Frame_${slot2}_${slug}.${ext}`;
+  return exportFileName({
+    slot: frame.frameIndex,
+    shotType: frame.shotType,
+    tier: "tile",
+    ext: tileExtensionFromUrl(frame.imageUrl),
+  });
+}
+
+/**
+ * `src` of an FCPXML `<media-rep>` for a clip file: a URL relative to the `.fcpxml` document, so the
+ * clip resolves to the file of that name in the timeline's own folder (an unpacked grid ZIP).
+ */
+export function fcpxmlRelativeMediaSrc(clipName: string): string {
+  return `./${encodeURIComponent(clipName)}`;
 }
 
 function roundEvenAtLeast(value: number, minEven = 64): number {

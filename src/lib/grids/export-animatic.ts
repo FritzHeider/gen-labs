@@ -18,6 +18,7 @@ import {
   ResolvedKenBurnsMotion,
   computeAnimaticSize,
   escapeXml,
+  fcpxmlRelativeMediaSrc,
   formatFcpxmlTime,
   formatTimecode24,
   nleFrameClipName,
@@ -523,7 +524,7 @@ export function buildFcpxmlDocument(input: FcpxmlDocumentInput): string {
 
     const safeClipName = escapeXml(entry.clipName);
     const uid = escapeXml(`gridforge-${input.gridId}-${entry.slot}-${index + 1}`);
-    const src = escapeXml(`file:///./${encodeURI(entry.clipName)}`);
+    const src = escapeXml(fcpxmlRelativeMediaSrc(entry.clipName));
     const note = escapeXml(
       `Shot: ${entry.shotType} | Lens: ${entry.focalLengthMm}mm ${entry.aperture} | Cue: ${entry.animaticMotionCue}`
     );
