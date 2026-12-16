@@ -56,6 +56,7 @@ describe(".env.example parity with runtime configuration", () => {
 
   it("documents dynamic provider gateway URLs and timeout override variables", () => {
     const dynamicVars = [
+      "GEMINI_BASE_URL",
       "OPENAI_BASE_URL",
       "ANTHROPIC_BASE_URL",
       "FAL_BASE_URL",

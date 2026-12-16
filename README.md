@@ -11,7 +11,7 @@ GridForge Studio V2 is an AI storyboard, 3×3 visual grid ideation, spatial 3D c
 - **Database & ORM:** Prisma ORM (`prisma/schema.prisma`) with SQLite default for local dev/test and PostgreSQL compatibility for production
 - **Storage:** Local filesystem (`public/media`, served via `/media/[...path]`) or S3-compatible object storage (`@aws-sdk/client-s3`)
 - **AI Orchestration & Failover:**
-  - **Structured LLM Directors:** OpenAI primary (`gpt-4o`) with Anthropic fallback (`claude-3-5-sonnet-20241022`) using strict JSON parsing and Zod validation
+  - **Structured LLM Directors:** Gemini primary (`gemini-4-hydrogen`) with OpenAI (`gpt-4o`) and Anthropic (`claude-3-5-sonnet-20241022`) fallback using strict JSON parsing and Zod validation
   - **Media Providers:** Fal.ai primary (`flux-pro`, `flux-redux`, `flux-pro/v1/fill`, `clarity-upscaler`, `depth-anything-v2`, `bria-rmbg`, video & audio adapters) with Replicate fallback, circuit breaker, and `ProviderUsageLog` cost/latency telemetry
 - **Media & Export Processing:** `sharp` (3×3 slicing, branded slate contact-sheet compositing, Adobe `.cube` 3D LUT trilinear interpolation, EXIF/XMP metadata embedding), `pdf-lib` (multi-page annotated storyboard PDF shot-list), `fluent-ffmpeg` + `@ffmpeg-installer/ffmpeg` (24fps Ken Burns MP4 animatics, multi-clip video stitching + AI Foley audio muxing), `archiver` (batch ZIP downloads)
 - **Testing:** Vitest (`npm run test`) and Playwright (`npm run test:e2e`)
@@ -81,7 +81,7 @@ npm install
 ```bash
 cp .env.example .env
 ```
-Populate at least one LLM key (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) and at least one media provider key (`FAL_KEY` or `REPLICATE_API_TOKEN`). With missing credentials, AI routes respond with HTTP `503` (there is no offline mock fallback in `src/`).
+Populate at least one LLM key (`GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`; the first one set, in that order, is used first) and at least one media provider key (`FAL_KEY` or `REPLICATE_API_TOKEN`). With missing credentials, AI routes respond with HTTP `503` (there is no offline mock fallback in `src/`).
 
 ### 3. Initialize Database (Prisma)
 ```bash
@@ -129,7 +129,7 @@ Open `http://localhost:3000`.
 - **Process Topology (SSE & Grid Locks):**
   - `GridStreamManager` (`src/lib/grids/grid-stream-manager.ts`) and per-grid mutation locks (`withGridLock`) run in-process. Deploy as a single Node.js instance (or ensure sticky routing to the originating instance during active generation streams).
 - **Provider Gateway & Timeout Overrides:**
-  - Set `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `FAL_BASE_URL`, `FAL_QUEUE_BASE_URL`, or `REPLICATE_BASE_URL` for proxies/gateways (plain `http(s)` URLs without query strings or credentials).
+  - Set `GEMINI_BASE_URL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `FAL_BASE_URL`, `FAL_QUEUE_BASE_URL`, or `REPLICATE_BASE_URL` for proxies/gateways (plain `http(s)` URLs without query strings or credentials).
   - Tune per-attempt deadlines with `LLM_TIMEOUT_MS` (default `90000`), `AI_PROVIDER_TIMEOUT_MS`, or `AI_PROVIDER_TIMEOUT_MS_<OPERATION>` (`TILE_IMAGE`, `TILE_INPAINT`, `DEPTH_MAP`, `REMOVE_BG` `45000`; `UPSCALE_4K`, `FOLEY_AUDIO` `120000`; `VIDEO_GEN` `600000`).
 
 ---

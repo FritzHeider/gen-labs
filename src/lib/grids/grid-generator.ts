@@ -136,7 +136,7 @@ export async function prepareDirectorImage(
 export async function generateStructuredGridPlan(
   options: GenerateGridRequest,
   extra?: {
-    preferredProvider?: "openai" | "anthropic";
+    preferredProvider?: LlmProvider;
     fetchFn?: typeof fetch;
     model?: string;
     /** Slots already resolved by the caller (skips the preset lookup). */

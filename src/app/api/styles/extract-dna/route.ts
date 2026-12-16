@@ -7,7 +7,7 @@ const ExtractDnaRequestSchema = z.object({
   imageUrl: z.string().min(1, "imageUrl is required"),
   userNotes: z.string().optional(),
   projectId: z.string().optional(),
-  provider: z.enum(["openai", "anthropic"]).optional(),
+  provider: z.enum(["gemini", "openai", "anthropic"]).optional(),
 });
 
 export async function POST(req: NextRequest | Request) {
