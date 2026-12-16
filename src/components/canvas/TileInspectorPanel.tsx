@@ -13,6 +13,7 @@ import {
   Copy,
   Info,
   Maximize2,
+  Monitor,
   Orbit,
   Tag,
   X,
@@ -38,6 +39,7 @@ export interface TileInspectorPanelProps {
   onOpenSpatialStage?: () => void;
   onOpenInpaint?: () => void;
   onOpenUpscale?: () => void;
+  onOpenPreview?: () => void;
   onClose: () => void;
 }
 
@@ -72,6 +74,7 @@ export default function TileInspectorPanel({
   onOpenSpatialStage,
   onOpenInpaint,
   onOpenUpscale,
+  onOpenPreview,
   onClose,
 }: TileInspectorPanelProps) {
   const [copiedField, setCopiedField] = useState<"seed" | "prompt" | null>(null);
@@ -434,6 +437,17 @@ export default function TileInspectorPanel({
               >
                 <Maximize2 className="w-3.5 h-3.5" />
                 Upscale / Export
+              </button>
+            )}
+            {onOpenPreview && tile.imageUrl && (
+              <button
+                type="button"
+                data-testid="inspector-open-preview"
+                onClick={onOpenPreview}
+                className="px-2.5 py-1.5 rounded-md bg-amber-600/20 border border-amber-400/50 text-xs text-amber-200 hover:bg-amber-600/35 cursor-pointer flex items-center gap-1.5"
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                Safe-Zone Preview
               </button>
             )}
           </div>

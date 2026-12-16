@@ -20,6 +20,7 @@ import {
   Loader2,
   Maximize2,
   MessageSquare,
+  Monitor,
   Orbit,
   Redo2,
   RotateCcw,
@@ -44,6 +45,7 @@ import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
 import BeforeAfterSlider from "./BeforeAfterSlider";
 import TileInspectorPanel from "./TileInspectorPanel";
 import SpatialCameraModal from "@/components/stage3d/SpatialCameraModal";
+import ThumbnailPreviewModal from "@/components/modals/ThumbnailPreviewModal";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
@@ -257,6 +259,7 @@ export default function GridCanvas({
   const [branchError, setBranchError] = useState<string | null>(null);
   /** Frame id of the tile whose upscale / export panel is open. */
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
+  const [previewFrameId, setPreviewFrameId] = useState<string | null>(null);
   const [transitionFrameId, setTransitionFrameId] = useState<string | null>(null);
   const [commentsFrameId, setCommentsFrameId] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -368,6 +371,7 @@ export default function GridCanvas({
     setBranchFrameId(null);
     setBranchError(null);
     setUpscaleFrameId(null);
+    setPreviewFrameId(null);
     setTransitionFrameId(null);
     setCommentsFrameId(null);
     setExportModalOpen(false);
@@ -515,7 +519,16 @@ export default function GridCanvas({
   /** Opens one of the tile panels (or closes it when it is open); the others close. */
   const togglePanel = useCallback(
     (
-      panel: "inspect" | "rig" | "spatial" | "inpaint" | "branch" | "upscale" | "transition" | "comments",
+      panel:
+        | "inspect"
+        | "rig"
+        | "spatial"
+        | "inpaint"
+        | "branch"
+        | "upscale"
+        | "preview"
+        | "transition"
+        | "comments",
       frameId: string | null
     ) => {
       setRigError(null);
@@ -527,6 +540,7 @@ export default function GridCanvas({
       setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
       setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
       setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
+      setPreviewFrameId((current) => (panel === "preview" && current !== frameId ? frameId : null));
       setTransitionFrameId((current) => (panel === "transition" && current !== frameId ? frameId : null));
       setCommentsFrameId((current) => (panel === "comments" && current !== frameId ? frameId : null));
       if (panel === "comments" && frameId && gridId) {
@@ -664,6 +678,15 @@ export default function GridCanvas({
       }
       return;
     }
+    // Space on a focused tile opens the Multi-Platform Safe-Zone & Colorblind Simulator
+    if ((event.code === "Space" || event.key === " ") && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id && slot.imageUrl) {
+        event.preventDefault();
+        togglePanel("preview", slot.id);
+      }
+      return;
+    }
     if (!event.shiftKey) return;
     const column = (slotIndex - 1) % 3;
     let target: number | null = null;
@@ -688,6 +711,7 @@ export default function GridCanvas({
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
   const upscaleSlot = upscaleFrameId ? slots.find((slot) => slot.id === upscaleFrameId) : undefined;
+  const previewSlot = previewFrameId ? slots.find((slot) => slot.id === previewFrameId) : undefined;
   const transitionSlot = transitionFrameId ? slots.find((slot) => slot.id === transitionFrameId) : undefined;
   const commentsSlot = commentsFrameId ? slots.find((slot) => slot.id === commentsFrameId) : undefined;
   const commentsSlotReview = commentsSlot?.id ? reviewByFrame[commentsSlot.id] : undefined;
@@ -855,7 +879,8 @@ export default function GridCanvas({
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. Hover or focus a
           tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, 3D stage (C), inpaint
-          brush &amp; depth/cutout (M), branch (B), upscale (U), animate (V), or pin-comments.
+          brush &amp; depth/cutout (M), branch (B), upscale (U), safe-zone preview (Space), animate (V),
+          or pin-comments.
         </p>
       )}
 
@@ -875,6 +900,7 @@ export default function GridCanvas({
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
           const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
+          const previewOpen = Boolean(slot.id) && slot.id === previewFrameId;
           const transitionOpen = Boolean(slot.id) && slot.id === transitionFrameId;
           const commentsOpen = Boolean(slot.id) && slot.id === commentsFrameId;
           const anyTileControlActive =
@@ -885,6 +911,7 @@ export default function GridCanvas({
             inpaintOpen ||
             branchOpen ||
             upscaleOpen ||
+            previewOpen ||
             transitionOpen ||
             commentsOpen;
           const bestUpscale =
@@ -904,7 +931,7 @@ export default function GridCanvas({
               tabIndex={editable ? 0 : undefined}
               aria-label={
                 editable
-                  ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move, I to inspect.`
+                  ? `Slot ${slot.frameIndex}: ${slot.shotType || "frame"}. Press Shift+Arrow to move, I to inspect, Space to preview.`
                   : undefined
               }
               draggable={canEdit && !comparing}
@@ -964,7 +991,9 @@ export default function GridCanvas({
                             ? "border-emerald-400 ring-1 ring-emerald-400/60"
                             : upscaleOpen
                               ? "border-sky-400 ring-1 ring-sky-400/60"
-                              : "border-slate-800 hover:border-indigo-500/50"
+                              : previewOpen
+                                ? "border-amber-400 ring-1 ring-amber-400/60"
+                                : "border-slate-800 hover:border-indigo-500/50"
               } ${canEdit && !comparing ? "cursor-grab active:cursor-grabbing" : ""} ${
                 dragFrom === slot.frameIndex ? "opacity-50" : ""
               }`}
@@ -1218,6 +1247,23 @@ export default function GridCanvas({
                     {slot.id && slot.imageUrl && (
                       <button
                         type="button"
+                        aria-label={`Thumbnail Safe-Zone & Colorblind Simulator: slot ${slot.frameIndex}`}
+                        aria-expanded={previewOpen}
+                        title="Thumbnail Safe-Zone & Colorblind Simulator (Space)"
+                        data-testid={`grid-preview-${slot.frameIndex}`}
+                        onClick={() => togglePanel("preview", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          previewOpen
+                            ? "bg-amber-600 border-amber-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
+                        }`}
+                      >
+                        <Monitor className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && slot.imageUrl && (
+                      <button
+                        type="button"
                         aria-label={`Animate to Frame: slot ${slot.frameIndex}`}
                         aria-expanded={transitionOpen}
                         title="Animate to Frame (V)"
@@ -1311,6 +1357,7 @@ export default function GridCanvas({
           onOpenSpatialStage={() => togglePanel("spatial", inspectSlot.id ?? null)}
           onOpenInpaint={() => togglePanel("inpaint", inspectSlot.id ?? null)}
           onOpenUpscale={() => togglePanel("upscale", inspectSlot.id ?? null)}
+          onOpenPreview={() => togglePanel("preview", inspectSlot.id ?? null)}
           onClose={() => setInspectFrameId(null)}
         />
       )}
@@ -1481,6 +1528,13 @@ export default function GridCanvas({
           setInpaintFrameId(null);
           setInpaintError(null);
         }}
+      />
+      <ThumbnailPreviewModal
+        open={Boolean(editable && previewSlot)}
+        slots={slots}
+        initialFrameIndex={previewSlot?.frameIndex ?? 1}
+        projectTitle={projectTitle}
+        onClose={() => setPreviewFrameId(null)}
       />
     </div>
   );

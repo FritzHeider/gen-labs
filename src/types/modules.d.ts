@@ -81,6 +81,14 @@ declare module "lucide-react" {
   export const RotateCw: LucideIcon;
   export const Contrast: LucideIcon;
   export const Pause: LucideIcon;
+  export const Monitor: LucideIcon;
+  export const Smartphone: LucideIcon;
+  export const Type: LucideIcon;
+  export const AlignLeft: LucideIcon;
+  export const AlignCenter: LucideIcon;
+  export const AlignRight: LucideIcon;
+  export const AlertTriangle: LucideIcon;
+  export const Sun: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;
