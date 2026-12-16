@@ -11,7 +11,9 @@ import {
   CheckSquare,
   Clapperboard,
   Download,
+  FileCode2,
   FileText,
+  FileVideo,
   Film,
   GitBranch,
   GripVertical,
@@ -46,6 +48,7 @@ import { clampNormalizedCoord, computeGridReviewSummary } from "@/lib/review/rev
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
+import { QuickExportKind, requestGridExport } from "@/lib/grids/export-studio";
 import BeforeAfterSlider from "./BeforeAfterSlider";
 import TileInspectorPanel from "./TileInspectorPanel";
 import SpatialCameraModal from "@/components/stage3d/SpatialCameraModal";
@@ -268,6 +271,8 @@ export default function GridCanvas({
   const [commentsFrameId, setCommentsFrameId] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [animaticModalOpen, setAnimaticModalOpen] = useState(false);
+  const [quickExportBusy, setQuickExportBusy] = useState<QuickExportKind | null>(null);
+  const [quickExportStatus, setQuickExportStatus] = useState<string | null>(null);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [reviewMode, setReviewMode] = useState(false);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
@@ -384,6 +389,9 @@ export default function GridCanvas({
     setTransitionFrameId(null);
     setCommentsFrameId(null);
     setExportModalOpen(false);
+    setAnimaticModalOpen(false);
+    setQuickExportBusy(null);
+    setQuickExportStatus(null);
     setShareModalOpen(false);
     setReviewMode(false);
     setReviewDrawerOpen(false);
@@ -747,6 +755,33 @@ export default function GridCanvas({
   const zipClass =
     "px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5";
 
+  const triggerQuickExport = useCallback(
+    async (kind: QuickExportKind, label: string) => {
+      if (!editable || !gridId || quickExportBusy) return;
+      setQuickExportBusy(kind);
+      setQuickExportStatus(null);
+      onError(null);
+      try {
+        const result = await requestGridExport(gridId, kind, {
+          title: projectTitle,
+          studioBrand,
+        });
+        setQuickExportStatus(`${label} downloaded (${result.fileName})`);
+      } catch (err: unknown) {
+        onError(describeError(err));
+      } finally {
+        setQuickExportBusy(null);
+      }
+    },
+    [editable, gridId, quickExportBusy, projectTitle, studioBrand, onError]
+  );
+
+  useEffect(() => {
+    if (!quickExportStatus) return;
+    const timer = setTimeout(() => setQuickExportStatus(null), 5000);
+    return () => clearTimeout(timer);
+  }, [quickExportStatus]);
+
   return (
     <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
       <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -754,7 +789,7 @@ export default function GridCanvas({
           <Layers className="w-4 h-4 text-indigo-400" />
           Live 3×3 Ideation Grid
         </h2>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {locked && (
             <span className="text-xs text-slate-400 flex items-center gap-1.5" role="status">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
@@ -843,6 +878,74 @@ export default function GridCanvas({
             <Clapperboard className="w-3.5 h-3.5 text-amber-400" />
             Animatic / NLE
           </button>
+          <div
+            data-testid="grid-quick-exports"
+            className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-950/80 px-1 py-0.5"
+          >
+            <span className="px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              1-Click
+            </span>
+            <button
+              type="button"
+              data-testid="quick-export-pdf"
+              disabled={!editable || !gridId || quickExportBusy !== null}
+              onClick={() => void triggerQuickExport("pdf", "PDF")}
+              title="1-click download annotated storyboard PDF shot-list"
+              className="px-1.5 py-1 rounded text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-cyan-200 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {quickExportBusy === "pdf" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              ) : (
+                <FileText className="w-3 h-3 text-cyan-400" />
+              )}
+              PDF
+            </button>
+            <button
+              type="button"
+              data-testid="quick-export-mp4"
+              disabled={!editable || !gridId || quickExportBusy !== null}
+              onClick={() => void triggerQuickExport("mp4", "MP4 Animatic")}
+              title="1-click render and download 24fps Ken Burns MP4 animatic"
+              className="px-1.5 py-1 rounded text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-amber-200 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {quickExportBusy === "mp4" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+              ) : (
+                <FileVideo className="w-3 h-3 text-amber-400" />
+              )}
+              MP4
+            </button>
+            <button
+              type="button"
+              data-testid="quick-export-edl"
+              disabled={!editable || !gridId || quickExportBusy !== null}
+              onClick={() => void triggerQuickExport("edl", "CMX 3600 .EDL")}
+              title="1-click download CMX 3600 .edl timeline"
+              className="px-1.5 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {quickExportBusy === "edl" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              ) : (
+                <FileCode2 className="w-3 h-3 text-cyan-400" />
+              )}
+              .edl
+            </button>
+            <button
+              type="button"
+              data-testid="quick-export-fcpxml"
+              disabled={!editable || !gridId || quickExportBusy !== null}
+              onClick={() => void triggerQuickExport("fcpxml", "FCPXML")}
+              title="1-click download Final Cut Pro / DaVinci Resolve .fcpxml timeline"
+              className="px-1.5 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {quickExportBusy === "fcpxml" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              ) : (
+                <FileCode2 className="w-3 h-3 text-cyan-400" />
+              )}
+              .fcpxml
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setReviewMode((prev) => !prev)}
@@ -903,6 +1006,17 @@ export default function GridCanvas({
           {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
         </div>
       </div>
+
+      {quickExportStatus && (
+        <div
+          role="status"
+          data-testid="grid-quick-export-status"
+          className="rounded-lg border border-cyan-500/30 bg-cyan-950/30 px-3 py-1.5 text-xs text-cyan-200 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          <span>{quickExportStatus}</span>
+        </div>
+      )}
 
       {hasStreamProgress && (
         <div
@@ -1649,6 +1763,10 @@ export default function GridCanvas({
         gridId={gridId}
         defaultProjectTitle={projectTitle}
         defaultStudioBrand={studioBrand}
+        onSwitchToAnimatic={() => {
+          setExportModalOpen(false);
+          setAnimaticModalOpen(true);
+        }}
         onClose={() => setExportModalOpen(false)}
       />
       <ExportAnimaticModal
@@ -1656,7 +1774,13 @@ export default function GridCanvas({
         gridId={gridId}
         aspectRatio={aspectRatio ?? tileAspectCss.replace(/\s*\/\s*/, ":")}
         slots={slots}
+        upscalesByFrame={upscalesByFrame}
         defaultProjectTitle={projectTitle}
+        defaultStudioBrand={studioBrand}
+        onSwitchToPdf={() => {
+          setAnimaticModalOpen(false);
+          setExportModalOpen(true);
+        }}
         onClose={() => setAnimaticModalOpen(false)}
       />
       <ClientReviewDrawer

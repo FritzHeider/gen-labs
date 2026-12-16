@@ -20,3 +20,23 @@ on a focused tile; the tile is Start Frame [A]. Only one of the five tile panels
 - The tile's stored transitions are listed (`transition-item-{id}`, `data-status`); a completed entry
   can be shown in the player, any finished entry deleted (`transition-delete-{id}`).
 - A transition changes no tile, so the grid is not locked and undo / redo are not involved.
+
+## SequencePanel (Tasks 6.2 & 9.7)
+
+Multi-Clip Video Sequence Timeline & AI Ambient Foley sequencer (`src/components/video/SequencePanel.tsx`,
+backed by `src/lib/videos/sequence-timeline.ts`).
+
+- **Frame Picker & Presets:** Click completed tiles (`sequence-add-frame-{n}`) or use presets
+  (`sequence-preset-key-beats` for `1 → 4 → 5 → 9`, `sequence-preset-all`, `sequence-clear`) to
+  populate the sequence queue (2–16 keyframes; consecutive duplicates are collapsed automatically).
+- **Multi-Track Visual Timeline (`sequence-timeline`):**
+  - Reorderable queue pills (`sequence-queue-item-{idx}`) with drag-and-drop plus `sequence-queue-left-{idx}`,
+    `sequence-queue-right-{idx}`, and `sequence-queue-remove-{idx}`.
+  - 24fps timecode ruler (`sequence-timeline-ruler`), Track V1 proportional clip transition blocks
+    (`sequence-clip-{idx}` inside `sequence-timeline-track`), and Track A1 AI Foley lane
+    (`sequence-foley-track`) with a 1-click toggle (`sequence-track-foley-toggle`) synchronized with
+    `sequence-foley-checkbox` and `sequence-foley-prompt`.
+- **Render Progress & Inline MP4 Player:** Submits to `POST /api/videos/sequence`, renders live
+  `sequence-progress-bar`, displays `sequence-player` (`<video>`), `sequence-audio-badge`, optional
+  `sequence-foley-meta` cost/latency pill, `sequence-stale-badge`, `sequence-rerender`, `sequence-download`,
+  and clickable project history (`sequence-history-item-{id}`, `sequence-delete-{id}`).

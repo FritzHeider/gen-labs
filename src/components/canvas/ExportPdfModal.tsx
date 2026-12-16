@@ -2,54 +2,39 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { AlertCircle, Download, FileText, Image as ImageIcon, Loader2, Upload, X } from "lucide-react";
+import {
+  AlertCircle,
+  Clapperboard,
+  Download,
+  FileCode2,
+  FileText,
+  FileVideo,
+  Image as ImageIcon,
+  Loader2,
+  Upload,
+  X,
+} from "lucide-react";
+import { QuickExportKind, requestGridExport } from "@/lib/grids/export-studio";
 
 export interface ExportPdfModalProps {
   open: boolean;
   gridId: string | null;
   defaultProjectTitle?: string;
   defaultStudioBrand?: string;
+  onSwitchToAnimatic?: () => void;
   onClose: () => void;
 }
 
-function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-}
-
-function fileNameFromDisposition(header: string | null, fallback: string): string {
-  if (!header) return fallback;
-  const match = header.match(/filename="([^"]+)"/i);
-  return match?.[1] || fallback;
-}
-
-async function readExportError(res: Response, fallback: string): Promise<string> {
-  try {
-    const body: unknown = await res.json();
-    if (body && typeof body === "object" && "error" in body && typeof body.error === "string") {
-      return body.error;
-    }
-  } catch {
-    // Response is not JSON; fall back to HTTP status
-  }
-  return `${fallback} (HTTP ${res.status})`;
-}
-
 /**
- * Studio export modal for downloading a custom-branded multi-page PDF shot-list or
- * standalone branded 3×3 contact sheet image.
+ * Studio export modal for downloading a custom-branded multi-page PDF shot-list,
+ * standalone branded 3×3 contact sheet image, or 1-click Animatic / NLE packages.
  */
 export default function ExportPdfModal({
   open,
   gridId,
   defaultProjectTitle,
   defaultStudioBrand,
+  onSwitchToAnimatic,
   onClose,
 }: ExportPdfModalProps) {
   const [studioBrand, setStudioBrand] = useState(defaultStudioBrand || "GRIDFORGE STUDIO V2");
@@ -61,7 +46,7 @@ export default function ExportPdfModal({
   const [includeContactSheet, setIncludeContactSheet] = useState(true);
   const [includeComments, setIncludeComments] = useState(true);
   const [contactSheetFormat, setContactSheetFormat] = useState<"png" | "jpeg" | "webp">("png");
-  const [busyMode, setBusyMode] = useState<"pdf" | "sheet" | null>(null);
+  const [busyMode, setBusyMode] = useState<QuickExportKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -71,6 +56,18 @@ export default function ExportPdfModal({
     if (defaultStudioBrand) setStudioBrand(defaultStudioBrand);
     if (defaultProjectTitle) setProjectTitle(defaultProjectTitle);
   }, [open, defaultStudioBrand, defaultProjectTitle]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && busyMode === null) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busyMode, onClose]);
 
   if (!open || !gridId) return null;
 
@@ -97,80 +94,90 @@ export default function ExportPdfModal({
     reader.readAsDataURL(file);
   };
 
-  const handleDownloadPdf = async () => {
+  const runExport = async (kind: QuickExportKind, body?: Record<string, unknown>) => {
     if (busyMode) return;
-    setBusyMode("pdf");
+    setBusyMode(kind);
     setError(null);
     try {
-      const res = await fetch(`/api/grids/${encodeURIComponent(gridId)}/export/pdf`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...buildBrandingPayload(),
-          paperSize,
-          includePrompts,
-          includeContactSheet,
-          includeComments,
-        }),
+      await requestGridExport(gridId, kind, {
+        title: projectTitle.trim() || defaultProjectTitle,
+        studioBrand: studioBrand.trim() || defaultStudioBrand,
+        body,
       });
-      if (!res.ok) {
-        setError(await readExportError(res, "Failed to generate PDF shot-list"));
-        return;
-      }
-      const blob = await res.blob();
-      const fallbackName = `gridforge_${gridId.slice(-8)}_shotlist.pdf`;
-      const fileName = fileNameFromDisposition(res.headers.get("Content-Disposition"), fallbackName);
-      triggerBlobDownload(blob, fileName);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to generate PDF shot-list");
+      setError(err instanceof Error ? err.message : "Export request failed");
     } finally {
       setBusyMode(null);
     }
   };
 
-  const handleDownloadContactSheet = async () => {
-    if (busyMode) return;
-    setBusyMode("sheet");
-    setError(null);
-    try {
-      const res = await fetch(`/api/grids/${encodeURIComponent(gridId)}/export/contact-sheet`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...buildBrandingPayload(),
-          format: contactSheetFormat,
-        }),
-      });
-      if (!res.ok) {
-        setError(await readExportError(res, "Failed to render branded contact sheet"));
-        return;
-      }
-      const blob = await res.blob();
-      const ext = contactSheetFormat === "jpeg" ? "jpg" : contactSheetFormat;
-      const fallbackName = `gridforge_${gridId.slice(-8)}_contact_sheet.${ext}`;
-      const fileName = fileNameFromDisposition(res.headers.get("Content-Disposition"), fallbackName);
-      triggerBlobDownload(blob, fileName);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to render branded contact sheet");
-    } finally {
-      setBusyMode(null);
-    }
-  };
+  const handleDownloadPdf = () =>
+    void runExport("pdf", {
+      ...buildBrandingPayload(),
+      paperSize,
+      includePrompts,
+      includeContactSheet,
+      includeComments,
+    });
+
+  const handleDownloadContactSheet = () =>
+    void runExport("contact-sheet", {
+      ...buildBrandingPayload(),
+      format: contactSheetFormat,
+    });
+
+  const summaryItems = [
+    paperSize === "LETTER" ? "US Letter" : "ISO A4",
+    includeContactSheet ? "Cover Sheet" : null,
+    includePrompts ? "Prompts" : null,
+    includeComments ? "Review Pins" : null,
+    studioLogoUrl.trim() ? "Custom Logo" : null,
+  ].filter((item): item is string => Boolean(item));
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[55] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Export PDF Shot-List and Branded Contact Sheet"
       data-testid="export-pdf-modal"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && busyMode === null) {
+          onClose();
+        }
+      }}
     >
-      <div className="w-full max-w-xl rounded-xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-slate-950/80">
-          <div className="flex items-center gap-2">
-            <FileText className="w-4 h-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold tracking-wide">Studio PDF Shot-List &amp; Branded Contact Sheet</h3>
+      <div className="w-full max-w-2xl rounded-xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
+        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800 bg-slate-950/80 flex-wrap">
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-sm font-semibold tracking-wide">Export Studio</h3>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+              <button
+                type="button"
+                data-testid="export-tab-pdf"
+                className="px-2.5 py-1 rounded-md bg-cyan-500/20 border border-cyan-500/40 text-cyan-200 font-semibold flex items-center gap-1"
+              >
+                <FileText className="w-3 h-3" />
+                PDF &amp; Sheet
+              </button>
+              {onSwitchToAnimatic && (
+                <button
+                  type="button"
+                  data-testid="export-tab-animatic"
+                  disabled={busyMode !== null}
+                  onClick={onSwitchToAnimatic}
+                  className="px-2.5 py-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <Clapperboard className="w-3 h-3 text-amber-400" />
+                  Animatic &amp; NLE
+                </button>
+              )}
+            </div>
           </div>
+
           <button
             type="button"
             onClick={onClose}
@@ -194,6 +201,18 @@ export default function ExportPdfModal({
               <span>{error}</span>
             </div>
           )}
+
+          <div
+            data-testid="export-pdf-summary"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-300"
+          >
+            <span>
+              Header:{" "}
+              <strong className="text-cyan-300">{studioBrand.trim() || "GRIDFORGE STUDIO V2"}</strong>
+              {projectTitle.trim() ? ` · ${projectTitle.trim()}` : ""}
+            </span>
+            <span className="font-mono text-slate-400">{summaryItems.join(" • ")}</span>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1">
@@ -355,36 +374,83 @@ export default function ExportPdfModal({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 text-xs">
-          <button
-            type="button"
-            onClick={handleDownloadContactSheet}
-            disabled={busyMode !== null}
-            data-testid="export-contact-sheet-submit"
-            className="px-3.5 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {busyMode === "sheet" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-            ) : (
-              <ImageIcon className="w-3.5 h-3.5 text-cyan-400" />
-            )}
-            Download Branded Contact Sheet
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 text-xs">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void runExport("edl")}
+              disabled={busyMode !== null}
+              data-testid="export-pdf-quick-edl"
+              className="px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200 font-mono text-[11px] flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "edl" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              ) : (
+                <FileCode2 className="w-3 h-3 text-cyan-400" />
+              )}
+              .EDL
+            </button>
+            <button
+              type="button"
+              onClick={() => void runExport("fcpxml")}
+              disabled={busyMode !== null}
+              data-testid="export-pdf-quick-fcpxml"
+              className="px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200 font-mono text-[11px] flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "fcpxml" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              ) : (
+                <FileCode2 className="w-3 h-3 text-cyan-400" />
+              )}
+              .FCPXML
+            </button>
+            <button
+              type="button"
+              onClick={() => void runExport("mp4")}
+              disabled={busyMode !== null}
+              data-testid="export-pdf-quick-mp4"
+              className="px-2.5 py-1.5 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200 font-mono text-[11px] flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "mp4" ? (
+                <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+              ) : (
+                <FileVideo className="w-3 h-3 text-amber-400" />
+              )}
+              MP4
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={handleDownloadPdf}
-            disabled={busyMode !== null}
-            data-testid="export-pdf-submit"
-            className="px-3.5 py-2 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {busyMode === "pdf" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            Download PDF Shot-List
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadContactSheet}
+              disabled={busyMode !== null}
+              data-testid="export-contact-sheet-submit"
+              className="px-3.5 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "contact-sheet" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              ) : (
+                <ImageIcon className="w-3.5 h-3.5 text-cyan-400" />
+              )}
+              Download Branded Contact Sheet
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={busyMode !== null}
+              data-testid="export-pdf-submit"
+              className="px-3.5 py-2 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "pdf" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              Download PDF Shot-List
+            </button>
+          </div>
         </div>
       </div>
     </div>

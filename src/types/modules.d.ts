@@ -95,6 +95,11 @@ declare module "lucide-react" {
   export const Filter: LucideIcon;
   export const PanelRight: LucideIcon;
   export const CheckSquare: LucideIcon;
+  export const FileCode2: LucideIcon;
+  export const FileVideo: LucideIcon;
+  export const Music: LucideIcon;
+  export const Scissors: LucideIcon;
+  export const ChevronUp: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

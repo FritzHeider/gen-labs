@@ -5,10 +5,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircle,
   ArrowRight,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Film,
   Loader2,
+  Music,
   RefreshCw,
+  Scissors,
   Trash2,
   Volume2,
   VolumeX,
@@ -29,6 +33,12 @@ import {
   TRANSITION_DURATIONS,
   TransitionDuration,
 } from "@/lib/videos/motion-plan";
+import {
+  buildSequenceTimelineLayout,
+  collapseAdjacentSequenceDuplicates,
+  formatSequenceFoleySummary,
+  moveSequenceQueueItem,
+} from "@/lib/videos/sequence-timeline";
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -109,6 +119,28 @@ function describeStage(progress: SequenceItem["progress"]): string {
   }
 }
 
+function computeProgressPercent(progress: SequenceItem["progress"]): number {
+  if (!progress) return 8;
+  switch (progress.stage) {
+    case "queued":
+      return 10;
+    case "rendering_clips": {
+      const total = Math.max(1, progress.totalClips);
+      return 15 + Math.round((progress.completedClips / total) * 55);
+    }
+    case "stitching":
+      return 78;
+    case "generating_foley":
+      return 88;
+    case "muxing_audio":
+      return 95;
+    case "completed":
+      return 100;
+    default:
+      return 20;
+  }
+}
+
 async function readError(res: Response, fallback: string): Promise<string> {
   try {
     const body: unknown = await res.json();
@@ -130,9 +162,9 @@ function readSequence(json: unknown): SequenceItem | null {
 }
 
 /**
- * Multi-Clip Video Sequence Stitcher & AI Ambient Foley panel (task 6.2).
- * Lets the creator queue ordered keyframes from the active grid, configure pacing and Foley audio,
- * poll the background stitcher, preview the resulting MP4, and download or re-render sequences.
+ * Multi-Clip Video Sequence Timeline Sequencer & AI Ambient Foley panel (Tasks 6.2 & 9.7).
+ * Lets the creator assemble ordered keyframes into a proportional multi-track timeline (V1 + A1),
+ * reorder clips, configure pacing/Foley audio, monitor live render progress, and play the stitched MP4.
  */
 export default function SequencePanel({
   projectId,
@@ -151,6 +183,7 @@ export default function SequencePanel({
   const [error, setError] = useState<string | null>(null);
   const [current, setCurrent] = useState<SequenceItem | null>(null);
   const [items, setItems] = useState<SequenceItem[]>([]);
+  const [dragQueueIndex, setDragQueueIndex] = useState<number | null>(null);
 
   const alive = useRef(true);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -255,10 +288,23 @@ export default function SequencePanel({
 
   const removeQueueAt = (index: number) => {
     setError(null);
+    setQueue((prev) => collapseAdjacentSequenceDuplicates(prev.filter((_, idx) => idx !== index)));
+  };
+
+  const moveQueueAt = (index: number, direction: "left" | "right") => {
+    setError(null);
+    setQueue((prev) => moveSequenceQueueItem(prev, index, direction));
+  };
+
+  const reorderQueueDrop = (fromIndex: number, toIndex: number) => {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+    setError(null);
     setQueue((prev) => {
-      const next = prev.filter((_, idx) => idx !== index);
-      // Collapse any newly adjacent duplicates so the queue always satisfies frameIds[i] !== frameIds[i+1]
-      return next.filter((item, idx) => idx === 0 || item.id !== next[idx - 1].id);
+      if (fromIndex >= prev.length || toIndex >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(fromIndex, 1);
+      copy.splice(toIndex, 0, moved);
+      return collapseAdjacentSequenceDuplicates(copy);
     });
   };
 
@@ -269,12 +315,12 @@ export default function SequencePanel({
     const picked = preferredSlots
       .map((slot) => bySlot.get(slot))
       .filter((tile): tile is SequencePanelTile => Boolean(tile));
-    setQueue(picked);
+    setQueue(collapseAdjacentSequenceDuplicates(picked));
   };
 
   const fillAll = () => {
     setError(null);
-    setQueue(sortedTiles.slice(0, MAX_SEQUENCE_FRAMES));
+    setQueue(collapseAdjacentSequenceDuplicates(sortedTiles.slice(0, MAX_SEQUENCE_FRAMES)));
   };
 
   const generating = submitting || current?.status === "generating";
@@ -346,8 +392,20 @@ export default function SequencePanel({
     }
   };
 
-  const clipCount = Math.max(0, queue.length - 1);
-  const estimatedDuration = clipCount * durationPerClip;
+  const timelineLayout = useMemo(
+    () => buildSequenceTimelineLayout(queue, durationPerClip),
+    [queue, durationPerClip]
+  );
+  const clipCount = timelineLayout.segments.length;
+  const estimatedDuration = timelineLayout.totalDurationSec;
+  const activeCurve: MotionCurve =
+    motionCurve === "preset" ? MOTION_PRESETS[pacingStyle].curve : motionCurve;
+  const foleyLaneLabel = formatSequenceFoleySummary(
+    generateFoleyAudio,
+    foleyPrompt,
+    clipCount,
+    estimatedDuration
+  );
   const failure = error ?? (current?.status === "failed" ? current.error : null);
   const fieldClass =
     "rounded-md bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-50";
@@ -355,14 +413,19 @@ export default function SequencePanel({
   return (
     <section
       data-testid="sequence-panel"
-      aria-label="Multi-Clip Video Sequence Stitcher"
+      aria-label="Multi-Clip Video Sequence Timeline"
       className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl"
     >
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-          <Film className="w-4 h-4 text-amber-400" />
-          Multi-Clip Sequence Stitcher &amp; AI Foley
-        </h3>
+        <div className="space-y-0.5">
+          <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+            <Film className="w-4 h-4 text-amber-400" />
+            Multi-Clip Video Sequence Timeline &amp; AI Foley
+          </h3>
+          <p className="text-[11px] text-slate-400">
+            Assemble ordered keyframes into a 24fps V1/A1 rough cut, reorder clips, toggle ambient Foley SFX, and preview inline.
+          </p>
+        </div>
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
@@ -441,39 +504,205 @@ export default function SequencePanel({
         )}
       </div>
 
-      {/* Ordered sequence queue */}
+      {/* Multi-Track Visual Timeline Sequencer */}
       {queue.length > 0 && (
-        <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2">
-          <div className="flex items-center justify-between text-[11px] text-slate-400">
-            <span className="font-medium text-slate-300">
-              Sequence Queue ({queue.length} frames · {clipCount} clip{clipCount === 1 ? "" : "s"} ·{" "}
-              {estimatedDuration}s)
-            </span>
+        <div
+          data-testid="sequence-timeline"
+          className="rounded-xl border border-slate-800 bg-slate-950/85 p-3.5 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+            <div className="flex items-center gap-2 text-slate-300 font-medium">
+              <Scissors className="w-3.5 h-3.5 text-amber-400" />
+              <span>
+                Sequence Queue ({queue.length} frame{queue.length === 1 ? "" : "s"} · {clipCount} clip
+                {clipCount === 1 ? "" : "s"} · {estimatedDuration}s)
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-amber-300">
+                TC {timelineLayout.totalTimecode}
+              </span>
+              <span>
+                {MOTION_PRESETS[pacingStyle].label} · {CURVE_LABELS[activeCurve]}
+              </span>
+            </div>
           </div>
+
+          {/* Reorderable Keyframe Queue Strip */}
           <div className="flex items-center gap-1.5 flex-wrap">
             {queue.map((item, idx) => (
               <React.Fragment key={`${item.id}-${idx}`}>
                 {idx > 0 && <ArrowRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />}
-                <div className="relative group flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 pr-1.5 overflow-hidden">
+                <div
+                  data-testid={`sequence-queue-item-${idx}`}
+                  draggable={!generating}
+                  onDragStart={() => setDragQueueIndex(idx)}
+                  onDragOver={(event) => {
+                    if (dragQueueIndex === null || generating) return;
+                    event.preventDefault();
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    if (dragQueueIndex !== null) {
+                      reorderQueueDrop(dragQueueIndex, idx);
+                    }
+                    setDragQueueIndex(null);
+                  }}
+                  onDragEnd={() => setDragQueueIndex(null)}
+                  className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 pr-1 overflow-hidden"
+                >
                   <img
                     src={item.imageUrl}
                     alt={`Queue step ${idx + 1}: slot ${item.frameIndex}`}
                     className="w-10 h-7 object-cover"
                     draggable={false}
                   />
-                  <span className="text-[11px] font-mono text-slate-200">#{item.frameIndex}</span>
+                  <span className="text-[11px] font-mono text-slate-200 px-0.5">
+                    #{item.frameIndex}
+                  </span>
                   <button
                     type="button"
+                    data-testid={`sequence-queue-left-${idx}`}
+                    disabled={generating || idx === 0}
+                    aria-label={`Move slot ${item.frameIndex} left`}
+                    title="Move earlier"
+                    onClick={() => moveQueueAt(idx, "left")}
+                    className="p-0.5 text-slate-400 hover:text-amber-300 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <ChevronLeft className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`sequence-queue-right-${idx}`}
+                    disabled={generating || idx === queue.length - 1}
+                    aria-label={`Move slot ${item.frameIndex} right`}
+                    title="Move later"
+                    onClick={() => moveQueueAt(idx, "right")}
+                    className="p-0.5 text-slate-400 hover:text-amber-300 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`sequence-queue-remove-${idx}`}
                     disabled={generating}
                     aria-label={`Remove slot ${item.frameIndex} at step ${idx + 1}`}
                     onClick={() => removeQueueAt(idx)}
-                    className="text-slate-500 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
+                    className="p-0.5 text-slate-500 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>
                 </div>
               </React.Fragment>
             ))}
+          </div>
+
+          {/* 24fps Timecode Ruler */}
+          <div
+            data-testid="sequence-timeline-ruler"
+            className="flex items-center justify-between border-b border-slate-800 pb-1 text-[10px] font-mono text-slate-500"
+          >
+            {timelineLayout.ticks.map((tick) => (
+              <span key={`${tick.sec}-${tick.timecode}`}>{tick.timecode}</span>
+            ))}
+          </div>
+
+          {/* Track V1: Proportional Video Transition Segments */}
+          <div className="space-y-1.5">
+            <div className="flex items-stretch gap-2">
+              <div className="w-9 shrink-0 rounded bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-mono font-semibold text-amber-300">
+                V1
+              </div>
+              {timelineLayout.segments.length === 0 ? (
+                <div
+                  data-testid="sequence-timeline-track"
+                  className="flex-1 rounded-md border border-dashed border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-500 italic"
+                >
+                  Select at least 1 more keyframe to create your first clip transition on Track V1.
+                </div>
+              ) : (
+                <div
+                  data-testid="sequence-timeline-track"
+                  className="flex-1 min-w-0 grid gap-1.5"
+                  style={{
+                    gridTemplateColumns: `repeat(${timelineLayout.segments.length}, minmax(0, 1fr))`,
+                  }}
+                >
+                  {timelineLayout.segments.map((seg) => (
+                    <div
+                      key={`${seg.fromTile.id}-${seg.toTile.id}-${seg.index}`}
+                      data-testid={`sequence-clip-${seg.index}`}
+                      className="rounded-md border border-amber-500/35 bg-gradient-to-r from-slate-900 via-amber-950/20 to-slate-900 p-2 min-w-0 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] font-mono">
+                        <span className="text-amber-300 font-semibold truncate">
+                          Clip {seg.index + 1}: #{seg.fromTile.frameIndex} → #{seg.toTile.frameIndex}
+                        </span>
+                        <span className="text-slate-400 shrink-0">{seg.durationSec}s</span>
+                      </div>
+                      <div className="flex items-center gap-1 min-w-0">
+                        <img
+                          src={seg.fromTile.imageUrl}
+                          alt={`Clip ${seg.index + 1} start`}
+                          className="w-7 h-4 rounded-sm object-cover border border-slate-700 shrink-0"
+                        />
+                        <ArrowRight className="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                        <img
+                          src={seg.toTile.imageUrl}
+                          alt={`Clip ${seg.index + 1} end`}
+                          className="w-7 h-4 rounded-sm object-cover border border-slate-700 shrink-0"
+                        />
+                        <span className="text-[10px] text-slate-400 truncate">
+                          {seg.fromTile.shotType || `Frame ${seg.fromTile.frameIndex}`} →{" "}
+                          {seg.toTile.shotType || `Frame ${seg.toTile.frameIndex}`}
+                        </span>
+                      </div>
+                      <div className="text-[9px] font-mono text-slate-500 truncate">
+                        {seg.startTimecode} – {seg.endTimecode}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Track A1: AI Ambient Foley Lane */}
+            <div className="flex items-stretch gap-2">
+              <div className="w-9 shrink-0 rounded bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-mono font-semibold text-emerald-300">
+                A1
+              </div>
+              <div
+                data-testid="sequence-foley-track"
+                className={`flex-1 min-w-0 rounded-md border px-3 py-2 flex items-center justify-between gap-3 flex-wrap transition ${
+                  generateFoleyAudio
+                    ? "border-emerald-500/40 bg-emerald-950/25 text-emerald-200"
+                    : "border-slate-800 bg-slate-900/50 text-slate-400"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0 text-[11px]">
+                  <Music
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      generateFoleyAudio ? "text-emerald-400" : "text-slate-500"
+                    }`}
+                  />
+                  <span className="truncate">{foleyLaneLabel}</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="sequence-track-foley-toggle"
+                  aria-pressed={generateFoleyAudio}
+                  disabled={generating}
+                  onClick={() => setGenerateFoleyAudio((prev) => !prev)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer disabled:opacity-40 shrink-0 ${
+                    generateFoleyAudio
+                      ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30"
+                      : "bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700"
+                  }`}
+                >
+                  {generateFoleyAudio ? "AI Foley: ON" : "Enable AI Foley"}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -571,6 +800,7 @@ export default function SequencePanel({
             </span>
             <input
               type="text"
+              data-testid="sequence-notes-input"
               value={notes}
               disabled={generating}
               maxLength={MAX_TRANSITION_NOTES_CHARS}
@@ -617,6 +847,29 @@ export default function SequencePanel({
           >
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{failure}</span>
+          </div>
+        )}
+
+        {generating && (
+          <div
+            data-testid="sequence-progress-bar"
+            className="rounded-lg border border-amber-500/30 bg-slate-950/90 px-3 py-2 space-y-1.5"
+          >
+            <div className="flex items-center justify-between text-[11px] text-slate-300">
+              <span className="flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                {describeStage(current?.progress ?? null)}
+              </span>
+              <span className="font-mono text-amber-300">
+                {computeProgressPercent(current?.progress ?? null)}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-amber-500 transition-all duration-300"
+                style={{ width: `${computeProgressPercent(current?.progress ?? null)}%` }}
+              />
+            </div>
           </div>
         )}
 
@@ -674,6 +927,15 @@ export default function SequencePanel({
                   </>
                 )}
               </span>
+              {current.foleyMeta && (
+                <span
+                  data-testid="sequence-foley-meta"
+                  className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-mono text-[10px]"
+                >
+                  {current.foleyMeta.provider} · {Math.round(current.foleyMeta.latencyMs)}ms · $
+                  {current.foleyMeta.estimatedUsd.toFixed(4)}
+                </span>
+              )}
               {current.stale && (
                 <span
                   data-testid="sequence-stale-badge"
@@ -752,6 +1014,7 @@ export default function SequencePanel({
               return (
                 <div
                   key={item.id}
+                  data-testid={`sequence-history-item-${item.id}`}
                   className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
                     selected
                       ? "border-amber-500/50 bg-amber-500/10 text-slate-100"

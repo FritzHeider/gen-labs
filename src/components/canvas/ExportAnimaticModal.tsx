@@ -1,7 +1,20 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Clapperboard, Download, Film, Loader2, Upload, Volume2, X } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Clapperboard,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  Film,
+  Loader2,
+  Upload,
+  Volume2,
+  X,
+} from "lucide-react";
 import {
   AnimaticResolution,
   DEFAULT_ANIMATIC_FRAME_SECONDS,
@@ -10,11 +23,20 @@ import {
   KenBurnsMotion,
   MAX_FRAME_SECONDS,
   MIN_FRAME_SECONDS,
+  NleFormat,
   NleMediaSource,
   computeAnimaticSize,
   formatTimecode24,
   quantizeDurationToFrames,
 } from "@/lib/grids/animatic-plan";
+import {
+  buildNleExportUrl,
+  buildNlePreviewEntries,
+  readExportError,
+  requestGridExport,
+  triggerBlobDownload,
+} from "@/lib/grids/export-studio";
+import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import type { GridSlotState } from "./GridCanvas";
 
 export interface ExportAnimaticModalProps {
@@ -22,51 +44,29 @@ export interface ExportAnimaticModalProps {
   gridId: string | null;
   aspectRatio?: string;
   slots: GridSlotState[];
+  upscalesByFrame?: Record<string, UpscaleRowLike[]>;
   defaultProjectTitle?: string;
+  defaultStudioBrand?: string;
+  onSwitchToPdf?: () => void;
   onClose: () => void;
 }
 
 type AudioMode = "none" | "foley" | "custom";
 
-function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-}
-
-function fileNameFromDisposition(header: string | null, fallback: string): string {
-  if (!header) return fallback;
-  const match = header.match(/filename="([^"]+)"/i);
-  return match?.[1] || fallback;
-}
-
-async function readExportError(res: Response, fallback: string): Promise<string> {
-  try {
-    const body: unknown = await res.json();
-    if (body && typeof body === "object" && "error" in body && typeof body.error === "string") {
-      return body.error;
-    }
-  } catch {
-    // Response is not JSON; fall back to HTTP status
-  }
-  return `${fallback} (HTTP ${res.status})`;
-}
-
 /**
  * Studio modal for rendering a 24fps Ken Burns MP4 animatic (silent, AI Ambient Foley, or
- * custom voiceover/audio) and downloading CMX 3600 .edl / Final Cut Pro .fcpxml timelines.
+ * custom voiceover/audio), inspecting & downloading CMX 3600 .edl / Final Cut Pro .fcpxml
+ * timelines, or triggering a 1-click PDF shot-list export.
  */
 export default function ExportAnimaticModal({
   open,
   gridId,
   aspectRatio = "16:9",
   slots,
+  upscalesByFrame = {},
   defaultProjectTitle,
+  defaultStudioBrand,
+  onSwitchToPdf,
   onClose,
 }: ExportAnimaticModalProps) {
   const orderedSlotIndexes = useMemo(
@@ -84,15 +84,19 @@ export default function ExportAnimaticModal({
   const [audioMode, setAudioMode] = useState<AudioMode>("none");
   const [foleyPrompt, setFoleyPrompt] = useState("");
   const [audioUrl, setAudioUrl] = useState("");
-  const [busyMode, setBusyMode] = useState<"mp4" | "edl" | "fcpxml" | null>(null);
+  const [busyMode, setBusyMode] = useState<"mp4" | "edl" | "fcpxml" | "pdf" | "inspect" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [previewVideoUrl, setPreviewVideoUrl] = useState<string | null>(null);
+  const [inspectedNle, setInspectedNle] = useState<{ format: NleFormat; content: string } | null>(null);
+  const [copiedNle, setCopiedNle] = useState(false);
   const audioFileRef = useRef<HTMLInputElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setInspectedNle(null);
+    setCopiedNle(false);
     if (defaultProjectTitle) setProjectTitle(defaultProjectTitle);
     setSelectedFrames(orderedSlotIndexes.length > 0 ? orderedSlotIndexes : [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   }, [open, defaultProjectTitle, orderedSlotIndexes]);
@@ -106,6 +110,18 @@ export default function ExportAnimaticModal({
     };
   }, []);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && busyMode === null) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busyMode, onClose]);
+
   const validDuration = Number.isFinite(durationPerFrame)
     ? Math.min(MAX_FRAME_SECONDS, Math.max(MIN_FRAME_SECONDS, durationPerFrame))
     : DEFAULT_ANIMATIC_FRAME_SECONDS;
@@ -115,7 +131,34 @@ export default function ExportAnimaticModal({
   const totalSeconds = totalTimelineFrames / 24;
   const targetDimensions = computeAnimaticSize(aspectRatio, resolution);
 
+  const nlePreviewEntries = useMemo(
+    () =>
+      buildNlePreviewEntries(
+        slots.map((slot) => ({
+          frameIndex: slot.frameIndex,
+          shotType: slot.shotType,
+          imageUrl: slot.imageUrl,
+          animaticMotionCue: slot.animaticMotionCue,
+          bestUpscale:
+            slot.id && slot.imageUrl
+              ? pickBestUpscale(upscalesByFrame[slot.id] ?? [], slot.imageUrl)
+              : null,
+        })),
+        selectedFrames,
+        validDuration,
+        mediaSource,
+        defaultMotion,
+        frameMotions
+      ),
+    [slots, upscalesByFrame, selectedFrames, validDuration, mediaSource, defaultMotion, frameMotions]
+  );
+
   if (!open || !gridId) return null;
+
+  const nleFrameIndexes =
+    selectedFrames.length > 0 && selectedFrames.length < orderedSlotIndexes.length
+      ? selectedFrames
+      : undefined;
 
   const toggleFrame = (frameIndex: number) => {
     setSelectedFrames((prev) => {
@@ -169,25 +212,16 @@ export default function ExportAnimaticModal({
         payload.audioUrl = audioUrl.trim();
       }
 
-      const res = await fetch(`/api/grids/${encodeURIComponent(gridId)}/export/animatic`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const result = await requestGridExport(gridId, "mp4", {
+        body: payload,
+        autoDownload: false,
       });
-      if (!res.ok) {
-        setError(await readExportError(res, "Failed to render Ken Burns animatic"));
-        return;
-      }
-
-      const blob = await res.blob();
-      const fallbackName = `gridforge_${gridId.slice(-8)}_animatic.mp4`;
-      const fileName = fileNameFromDisposition(res.headers.get("Content-Disposition"), fallbackName);
-      triggerBlobDownload(blob, fileName);
+      triggerBlobDownload(result.blob, result.fileName);
 
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
-      const nextPreviewUrl = URL.createObjectURL(blob);
+      const nextPreviewUrl = URL.createObjectURL(result.blob);
       previewUrlRef.current = nextPreviewUrl;
       setPreviewVideoUrl(nextPreviewUrl);
     } catch (err: unknown) {
@@ -197,33 +231,17 @@ export default function ExportAnimaticModal({
     }
   };
 
-  const handleDownloadNle = async (format: "edl" | "fcpxml") => {
+  const handleDownloadNle = async (format: NleFormat) => {
     if (busyMode) return;
     setBusyMode(format);
     setError(null);
     try {
-      const params = new URLSearchParams({
-        format,
-        durationPerFrame: String(validDuration),
+      await requestGridExport(gridId, format, {
+        durationPerFrame: validDuration,
         mediaSource,
+        title: projectTitle.trim() || defaultProjectTitle,
+        frameIndexes: nleFrameIndexes,
       });
-      if (projectTitle.trim()) {
-        params.set("title", projectTitle.trim());
-      }
-      if (selectedFrames.length > 0 && selectedFrames.length < orderedSlotIndexes.length) {
-        params.set("frameIndexes", selectedFrames.join(","));
-      }
-
-      const res = await fetch(`/api/grids/${encodeURIComponent(gridId)}/export/nle?${params.toString()}`);
-      if (!res.ok) {
-        setError(await readExportError(res, `Failed to export .${format} timeline`));
-        return;
-      }
-
-      const blob = await res.blob();
-      const fallbackName = `gridforge_${gridId.slice(-8)}_timeline.${format}`;
-      const fileName = fileNameFromDisposition(res.headers.get("Content-Disposition"), fallbackName);
-      triggerBlobDownload(blob, fileName);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : `Failed to export .${format} timeline`);
     } finally {
@@ -231,20 +249,108 @@ export default function ExportAnimaticModal({
     }
   };
 
+  const handleInspectNle = async (format: NleFormat) => {
+    if (busyMode) return;
+    if (inspectedNle?.format === format) {
+      setInspectedNle(null);
+      return;
+    }
+    setBusyMode("inspect");
+    setError(null);
+    setCopiedNle(false);
+    try {
+      const url = buildNleExportUrl(gridId, {
+        format,
+        durationPerFrame: validDuration,
+        mediaSource,
+        title: projectTitle.trim() || defaultProjectTitle,
+        frameIndexes: nleFrameIndexes,
+      });
+      const res = await fetch(url);
+      if (!res.ok) {
+        setError(await readExportError(res, `Failed to load .${format} preview`));
+        return;
+      }
+      const content = await res.text();
+      setInspectedNle({ format, content });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : `Failed to load .${format} preview`);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleCopyInspectedNle = async () => {
+    if (!inspectedNle) return;
+    try {
+      await navigator.clipboard.writeText(inspectedNle.content);
+      setCopiedNle(true);
+      setTimeout(() => setCopiedNle(false), 1800);
+    } catch {
+      setError("Clipboard copy failed in this browser context");
+    }
+  };
+
+  const handleQuickPdf = async () => {
+    if (busyMode) return;
+    setBusyMode("pdf");
+    setError(null);
+    try {
+      await requestGridExport(gridId, "pdf", {
+        title: projectTitle.trim() || defaultProjectTitle,
+        studioBrand: defaultStudioBrand,
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to generate PDF shot-list");
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[55] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Export Ken Burns MP4 Animatic and NLE Timeline"
       data-testid="export-animatic-modal"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && busyMode === null) {
+          onClose();
+        }
+      }}
     >
-      <div className="w-full max-w-2xl rounded-xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-slate-950/80">
-          <div className="flex items-center gap-2">
-            <Clapperboard className="w-4 h-4 text-amber-400" />
-            <h3 className="text-sm font-semibold tracking-wide">Ken Burns 24fps Animatic &amp; NLE Timeline Export</h3>
+      <div className="w-full max-w-3xl rounded-xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
+        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800 bg-slate-950/80 flex-wrap">
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Clapperboard className="w-4 h-4 text-amber-400" />
+              <h3 className="text-sm font-semibold tracking-wide">Export Studio</h3>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+              {onSwitchToPdf && (
+                <button
+                  type="button"
+                  data-testid="export-tab-pdf"
+                  disabled={busyMode !== null}
+                  onClick={onSwitchToPdf}
+                  className="px-2.5 py-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <FileText className="w-3 h-3 text-cyan-400" />
+                  PDF &amp; Sheet
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="export-tab-animatic"
+                className="px-2.5 py-1 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-200 font-semibold flex items-center gap-1"
+              >
+                <Clapperboard className="w-3 h-3" />
+                Animatic &amp; NLE
+              </button>
+            </div>
           </div>
+
           <button
             type="button"
             onClick={onClose}
@@ -292,8 +398,12 @@ export default function ExportAnimaticModal({
                 data-testid="animatic-resolution"
                 className="w-full rounded-md bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-amber-400"
               >
-                <option value="720p">720p ({computeAnimaticSize(aspectRatio, "720p").width}×{computeAnimaticSize(aspectRatio, "720p").height})</option>
-                <option value="1080p">1080p ({computeAnimaticSize(aspectRatio, "1080p").width}×{computeAnimaticSize(aspectRatio, "1080p").height})</option>
+                <option value="720p">
+                  720p ({computeAnimaticSize(aspectRatio, "720p").width}×{computeAnimaticSize(aspectRatio, "720p").height})
+                </option>
+                <option value="1080p">
+                  1080p ({computeAnimaticSize(aspectRatio, "1080p").width}×{computeAnimaticSize(aspectRatio, "1080p").height})
+                </option>
               </select>
             </label>
 
@@ -316,7 +426,8 @@ export default function ExportAnimaticModal({
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] font-mono text-slate-300">
             <span>
-              Runtime: <strong className="text-amber-300">{totalSeconds.toFixed(2)}s</strong> ({totalTimelineFrames} frames @ 24fps)
+              Runtime: <strong className="text-amber-300">{totalSeconds.toFixed(2)}s</strong> ({totalTimelineFrames}{" "}
+              frames @ 24fps)
             </span>
             <span>
               TC Out: <strong className="text-cyan-300">{formatTimecode24(totalTimelineFrames)}</strong> • Output:{" "}
@@ -500,9 +611,114 @@ export default function ExportAnimaticModal({
             )}
           </div>
 
+          {/* 24fps NLE Clip & Timecode Preview Table + Live EDL/FCPXML Inspector */}
+          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-slate-300 font-medium flex items-center gap-1.5">
+                <FileCode2 className="w-3.5 h-3.5 text-cyan-400" />
+                24fps NLE Edit Decision Preview ({nlePreviewEntries.length} clips)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleInspectNle("edl")}
+                  disabled={busyMode !== null}
+                  data-testid="animatic-nle-inspect-edl"
+                  className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer disabled:opacity-50 ${
+                    inspectedNle?.format === "edl"
+                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-200"
+                      : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800"
+                  }`}
+                >
+                  Inspect .EDL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleInspectNle("fcpxml")}
+                  disabled={busyMode !== null}
+                  data-testid="animatic-nle-inspect-fcpxml"
+                  className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer disabled:opacity-50 ${
+                    inspectedNle?.format === "fcpxml"
+                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-200"
+                      : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800"
+                  }`}
+                >
+                  Inspect .FCPXML
+                </button>
+              </div>
+            </div>
+
+            <div
+              data-testid="animatic-nle-preview"
+              className="max-h-40 overflow-y-auto rounded border border-slate-800 bg-slate-950"
+            >
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead className="sticky top-0 bg-slate-900 text-slate-400 font-mono">
+                  <tr>
+                    <th className="px-2 py-1 border-b border-slate-800">#</th>
+                    <th className="px-2 py-1 border-b border-slate-800">Clip Name</th>
+                    <th className="px-2 py-1 border-b border-slate-800">TC In</th>
+                    <th className="px-2 py-1 border-b border-slate-800">TC Out</th>
+                    <th className="px-2 py-1 border-b border-slate-800">Motion</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {nlePreviewEntries.map((entry) => (
+                    <tr key={`${entry.eventNumber}-${entry.slot}`} className="text-slate-300">
+                      <td className="px-2 py-1 font-mono text-slate-400">{entry.eventNumber}</td>
+                      <td className="px-2 py-1 font-mono text-cyan-200 truncate max-w-[200px]">
+                        {entry.clipName}
+                      </td>
+                      <td className="px-2 py-1 font-mono">{entry.tcIn}</td>
+                      <td className="px-2 py-1 font-mono">{entry.tcOut}</td>
+                      <td className="px-2 py-1 text-slate-400">{entry.motionLabel}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {inspectedNle && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-mono text-cyan-300 uppercase">
+                    Live .{inspectedNle.format} Source
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInspectedNle()}
+                    data-testid="animatic-nle-copy"
+                    className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedNle ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre
+                  data-testid="animatic-nle-raw-preview"
+                  data-format={inspectedNle.format}
+                  className="max-h-40 overflow-auto rounded border border-slate-800 bg-black p-2.5 text-[10px] font-mono text-slate-200 whitespace-pre"
+                >
+                  {inspectedNle.content}
+                </pre>
+              </div>
+            )}
+          </div>
+
           {previewVideoUrl && (
             <div className="rounded-lg border border-slate-800 bg-black p-2 space-y-1.5">
-              <div className="text-[11px] text-slate-400 font-medium">Rendered Animatic Preview (24fps H.264)</div>
+              <div className="text-[11px] text-slate-400 font-medium">
+                Rendered Animatic Preview (24fps H.264)
+              </div>
               <video
                 src={previewVideoUrl}
                 controls
@@ -514,51 +730,68 @@ export default function ExportAnimaticModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 text-xs">
           <button
             type="button"
-            onClick={() => handleDownloadNle("edl")}
+            onClick={handleQuickPdf}
             disabled={busyMode !== null}
-            data-testid="animatic-export-edl-submit"
+            data-testid="animatic-export-pdf-submit"
             className="px-3 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >
-            {busyMode === "edl" ? (
+            {busyMode === "pdf" ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
             ) : (
-              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <FileText className="w-3.5 h-3.5 text-cyan-400" />
             )}
-            Download .EDL
+            1-Click PDF
           </button>
 
-          <button
-            type="button"
-            onClick={() => handleDownloadNle("fcpxml")}
-            disabled={busyMode !== null}
-            data-testid="animatic-export-fcpxml-submit"
-            className="px-3 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {busyMode === "fcpxml" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-            ) : (
-              <Download className="w-3.5 h-3.5 text-cyan-400" />
-            )}
-            Download .FCPXML
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleDownloadNle("edl")}
+              disabled={busyMode !== null}
+              data-testid="animatic-export-edl-submit"
+              className="px-3 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "edl" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-cyan-400" />
+              )}
+              Download .EDL
+            </button>
 
-          <button
-            type="button"
-            onClick={handleDownloadMp4}
-            disabled={busyMode !== null}
-            data-testid="animatic-export-mp4-submit"
-            className="px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {busyMode === "mp4" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Film className="w-3.5 h-3.5" />
-            )}
-            Render &amp; Download MP4
-          </button>
+            <button
+              type="button"
+              onClick={() => handleDownloadNle("fcpxml")}
+              disabled={busyMode !== null}
+              data-testid="animatic-export-fcpxml-submit"
+              className="px-3 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "fcpxml" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-cyan-400" />
+              )}
+              Download .FCPXML
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadMp4}
+              disabled={busyMode !== null}
+              data-testid="animatic-export-mp4-submit"
+              className="px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyMode === "mp4" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Film className="w-3.5 h-3.5" />
+              )}
+              Render &amp; Download MP4
+            </button>
+          </div>
         </div>
       </div>
     </div>
