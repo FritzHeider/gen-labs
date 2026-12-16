@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   STUDIO_SESSION_COOKIE,
   buildStudioSessionCookieOptions,
+  hasStudioSession,
   isStudioAccessKeyRequired,
   signStudioSessionToken,
   verifyStudioAccessKey,
@@ -24,6 +25,18 @@ async function readAccessKey(req: Request): Promise<unknown> {
  * caller that sends that key as `accessKey`, which is what stops a reviewer on a share link from
  * obtaining it. When it is not set, any caller that can reach this endpoint receives the cookie.
  */
+/**
+ * Reports whether this browser already holds a valid Studio session and whether obtaining one
+ * needs the access key. The Studio page reads this on load so it can obtain the session up front
+ * instead of having its first Studio write refused.
+ */
+export async function GET(req: NextRequest | Request) {
+  return NextResponse.json(
+    { active: hasStudioSession(req), requiresStudioAccessKey: isStudioAccessKeyRequired() },
+    { status: 200 }
+  );
+}
+
 export async function POST(req: NextRequest | Request) {
   if (isStudioAccessKeyRequired() && !verifyStudioAccessKey(await readAccessKey(req))) {
     return NextResponse.json(

@@ -46,6 +46,27 @@ async function obtainStudioSession(): Promise<boolean> {
 }
 
 /**
+ * Called once when the Studio page loads. When no access key is configured and this browser has no
+ * Studio session yet, it obtains one so the first Studio write is not refused and repeated. With an
+ * access key configured it does nothing: the operator is asked for the key by `studioFetch` when a
+ * Studio action first needs it. Failures are left to `studioFetch`, which recovers on demand.
+ */
+export async function primeStudioSession(): Promise<void> {
+  try {
+    const res = await fetch(STUDIO_SESSION_ENDPOINT, { method: "GET", credentials: "same-origin" });
+    if (!res.ok) return;
+    const state = (await res.json().catch(() => null)) as {
+      active?: unknown;
+      requiresStudioAccessKey?: unknown;
+    } | null;
+    if (!state || state.active === true || state.requiresStudioAccessKey === true) return;
+    await requestStudioSession();
+  } catch {
+    // A network failure here is not an error for the page: `studioFetch` obtains the session on demand.
+  }
+}
+
+/**
  * `fetch` for Studio-side share-link management and frame comment and approval writes. Those routes
  * refuse a request that has neither a share token nor the Studio session cookie; when that refusal
  * comes back, this obtains the cookie from the Studio session endpoint and repeats the request once.

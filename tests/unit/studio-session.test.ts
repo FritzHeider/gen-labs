@@ -8,7 +8,8 @@ import {
   verifyStudioAccessKey,
   verifyStudioSessionToken,
 } from "@/lib/review/share-auth";
-import { STUDIO_SESSION_ENDPOINT, studioFetch } from "@/lib/review/studio-fetch";
+import { STUDIO_SESSION_ENDPOINT, primeStudioSession, studioFetch } from "@/lib/review/studio-fetch";
+import { GET as studioSessionStatusRoute, POST as studioSessionRoute } from "@/app/api/studio/session/route";
 
 const withCookie = (value: string) =>
   new Request("http://localhost:3000/api/frames/f1/approval", {
@@ -189,5 +190,75 @@ describe("studioFetch", () => {
     const headless = await studioFetch("/api/grids/g1/share", { method: "GET" });
     expect(headless.status).toBe(401);
     expect(headlessMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("primeStudioSession", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  it("obtains the session when none is active and no access key is required", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json(200, { active: false, requiresStudioAccessKey: false }))
+      .mockResolvedValueOnce(json(200, { success: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await primeStudioSession();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]).toEqual([STUDIO_SESSION_ENDPOINT, { method: "GET", credentials: "same-origin" }]);
+    expect(fetchMock.mock.calls[1]).toEqual([STUDIO_SESSION_ENDPOINT, { method: "POST", credentials: "same-origin" }]);
+  });
+
+  it("does not request a session when one is active, a key is required, or the status call fails", async () => {
+    for (const first of [
+      () => Promise.resolve(json(200, { active: true, requiresStudioAccessKey: false })),
+      () => Promise.resolve(json(200, { active: false, requiresStudioAccessKey: true })),
+      () => Promise.resolve(json(500, { error: "down" })),
+      () => Promise.reject(new Error("network down")),
+    ]) {
+      const fetchMock = vi.fn(first);
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(primeStudioSession()).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("GET /api/studio/session", () => {
+  const previousKey = process.env.STUDIO_ACCESS_KEY;
+  afterEach(() => {
+    if (previousKey === undefined) delete process.env.STUDIO_ACCESS_KEY;
+    else process.env.STUDIO_ACCESS_KEY = previousKey;
+  });
+
+  const status = async (cookie?: string) => {
+    const res = await studioSessionStatusRoute(
+      new Request("http://localhost:3000/api/studio/session", { headers: cookie ? { cookie } : {} })
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as { active: boolean; requiresStudioAccessKey: boolean };
+  };
+
+  it("reports the session and key state without issuing a cookie", async () => {
+    delete process.env.STUDIO_ACCESS_KEY;
+    expect(await status()).toEqual({ active: false, requiresStudioAccessKey: false });
+    expect(await status("gf_studio_session=forged.value")).toEqual({ active: false, requiresStudioAccessKey: false });
+
+    const issued = await studioSessionRoute(new Request("http://localhost:3000/api/studio/session", { method: "POST" }));
+    const cookie = (issued.headers.get("set-cookie") ?? "").split(";")[0];
+    expect(cookie.startsWith("gf_studio_session=")).toBe(true);
+    expect(await status(cookie)).toEqual({ active: true, requiresStudioAccessKey: false });
+
+    process.env.STUDIO_ACCESS_KEY = "operator-key-for-status-test";
+    const keyed = await status(cookie);
+    expect(keyed.requiresStudioAccessKey).toBe(true);
+    expect(keyed.active).toBe(false);
+    const res = await studioSessionStatusRoute(new Request("http://localhost:3000/api/studio/session"));
+    expect(res.headers.get("set-cookie")).toBeNull();
   });
 });

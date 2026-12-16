@@ -33,6 +33,7 @@ import PresetCommandBar from "@/components/studio/PresetCommandBar";
 import TelemetryDashboardModal from "@/components/telemetry/TelemetryDashboardModal";
 import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
 import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
+import { primeStudioSession } from "@/lib/review/studio-fetch";
 import {
   ASPECT_RATIO_OPTIONS,
   BUILT_IN_WORKFLOW_PRESETS,
@@ -226,6 +227,11 @@ export default function StudioHomePage() {
   const referenceFileInputRef = useRef<HTMLInputElement | null>(null);
   /** The grid on the canvas, readable from callbacks that outlive a render. */
   const activeGridRef = useRef<string | null>(null);
+
+  // Obtain the Studio session up front so share-link, comment and approval actions are not refused first
+  useEffect(() => {
+    void primeStudioSession();
+  }, []);
 
   // Load the studio project and the saved custom workflow presets
   useEffect(() => {
