@@ -76,6 +76,9 @@ declare module "lucide-react" {
   export const Tag: LucideIcon;
   export const Aperture: LucideIcon;
   export const Sparkle: LucideIcon;
+  export const Orbit: LucideIcon;
+  export const Box: LucideIcon;
+  export const RotateCw: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

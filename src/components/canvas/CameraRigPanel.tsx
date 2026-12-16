@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { AlertCircle, Camera, Loader2, Lock, X } from "lucide-react";
+import { AlertCircle, Camera, Loader2, Lock, Orbit, X } from "lucide-react";
 
 export const CAMERA_ADJUSTMENTS = [
   { id: "zoom_in", label: "Zoom in" },
@@ -53,6 +53,7 @@ export interface CameraRigPanelProps {
   /** The API's answer to the last render that failed. */
   error: string | null;
   onRender: (request: CameraRigRequest) => void;
+  onOpenSpatialStage?: () => void;
   onClose: () => void;
 }
 
@@ -71,7 +72,15 @@ function readNumber(text: string, min: number, max: number, wholeOnly: boolean):
  * azimuth and elevation, the seed, and an instruction for the director. Only what the user changed
  * is sent; with nothing changed the tile is re-rolled with a new seed.
  */
-export default function CameraRigPanel({ tile, busy, enabled, error, onRender, onClose }: CameraRigPanelProps) {
+export default function CameraRigPanel({
+  tile,
+  busy,
+  enabled,
+  error,
+  onRender,
+  onOpenSpatialStage,
+  onClose,
+}: CameraRigPanelProps) {
   const [adjustment, setAdjustment] = useState<string | null>(null);
   const [focal, setFocal] = useState<number | null>(null);
   const [aperture, setAperture] = useState("");
@@ -145,15 +154,28 @@ export default function CameraRigPanel({ tile, busy, enabled, error, onRender, o
             {hasSeed ? ` • seed ${tile.seed}` : ""}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close camera rig"
-          data-testid="rig-close"
-          className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          {onOpenSpatialStage && (
+            <button
+              type="button"
+              onClick={onOpenSpatialStage}
+              data-testid="rig-open-stage3d"
+              className="px-2 py-1 rounded bg-cyan-600/20 border border-cyan-400/40 text-[11px] text-cyan-200 hover:bg-cyan-600/35 flex items-center gap-1 cursor-pointer"
+            >
+              <Orbit className="w-3.5 h-3.5" />
+              3D Stage
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close camera rig"
+            data-testid="rig-close"
+            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <fieldset className="space-y-1.5" disabled={busy}>

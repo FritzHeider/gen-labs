@@ -20,6 +20,7 @@ import {
   Loader2,
   Maximize2,
   MessageSquare,
+  Orbit,
   Redo2,
   RotateCcw,
   Share2,
@@ -41,6 +42,7 @@ import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 import { parseVideoHandoffTags } from "@/lib/grids/tile-inspector";
 import BeforeAfterSlider from "./BeforeAfterSlider";
 import TileInspectorPanel from "./TileInspectorPanel";
+import SpatialCameraModal from "@/components/stage3d/SpatialCameraModal";
 
 export interface GridSlotState {
   /** GridFrame id; known once the grid is completed. Stays with the picture when tiles move. */
@@ -242,6 +244,8 @@ export default function GridCanvas({
   const [rigFrameId, setRigFrameId] = useState<string | null>(null);
   const [rigBusy, setRigBusy] = useState(false);
   const [rigError, setRigError] = useState<string | null>(null);
+  /** Frame id of the tile whose 3D Spatial Camera Stage modal is open. */
+  const [spatialFrameId, setSpatialFrameId] = useState<string | null>(null);
   /** Frame id of the tile whose inpaint brush panel is open. Only one of the two panels is open at a time. */
   const [inpaintFrameId, setInpaintFrameId] = useState<string | null>(null);
   const [inpaintBusy, setInpaintBusy] = useState(false);
@@ -357,6 +361,7 @@ export default function GridCanvas({
     setInspectFrameId(null);
     setRigFrameId(null);
     setRigError(null);
+    setSpatialFrameId(null);
     setInpaintFrameId(null);
     setInpaintError(null);
     setBranchFrameId(null);
@@ -509,7 +514,7 @@ export default function GridCanvas({
   /** Opens one of the tile panels (or closes it when it is open); the others close. */
   const togglePanel = useCallback(
     (
-      panel: "inspect" | "rig" | "inpaint" | "branch" | "upscale" | "transition" | "comments",
+      panel: "inspect" | "rig" | "spatial" | "inpaint" | "branch" | "upscale" | "transition" | "comments",
       frameId: string | null
     ) => {
       setRigError(null);
@@ -517,6 +522,7 @@ export default function GridCanvas({
       setBranchError(null);
       setInspectFrameId((current) => (panel === "inspect" && current !== frameId ? frameId : null));
       setRigFrameId((current) => (panel === "rig" && current !== frameId ? frameId : null));
+      setSpatialFrameId((current) => (panel === "spatial" && current !== frameId ? frameId : null));
       setInpaintFrameId((current) => (panel === "inpaint" && current !== frameId ? frameId : null));
       setBranchFrameId((current) => (panel === "branch" && current !== frameId ? frameId : null));
       setUpscaleFrameId((current) => (panel === "upscale" && current !== frameId ? frameId : null));
@@ -612,6 +618,15 @@ export default function GridCanvas({
       }
       return;
     }
+    // C on a focused tile opens the 3D Spatial Camera Stage
+    if (event.key.toLowerCase() === "c" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
+      if (editable && slot?.id) {
+        event.preventDefault();
+        togglePanel("spatial", slot.id);
+      }
+      return;
+    }
     // B on a focused tile opens "Expand from This Frame"
     if (event.key.toLowerCase() === "b" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const slot = slots.find((candidate) => candidate.frameIndex === slotIndex);
@@ -659,6 +674,7 @@ export default function GridCanvas({
     inspectSlotIdx >= 0 && inspectSlotIdx < slots.length - 1 ? slots[inspectSlotIdx + 1] : undefined;
   const inspectSlotReview = inspectSlot?.id ? reviewByFrame[inspectSlot.id] : undefined;
   const rigSlot = rigFrameId ? slots.find((slot) => slot.id === rigFrameId) : undefined;
+  const spatialSlot = spatialFrameId ? slots.find((slot) => slot.id === spatialFrameId) : undefined;
   const inpaintSlot = inpaintFrameId ? slots.find((slot) => slot.id === inpaintFrameId) : undefined;
   const branchSlot = branchFrameId ? slots.find((slot) => slot.id === branchFrameId) : undefined;
   const upscaleSlot = upscaleFrameId ? slots.find((slot) => slot.id === upscaleFrameId) : undefined;
@@ -828,8 +844,8 @@ export default function GridCanvas({
       {editable && (
         <p className="text-[11px] text-slate-500">
           Drag a tile onto another to swap them, or focus a tile and press Shift+Arrow. Hover or focus a
-          tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, inpaint brush, branch (B),
-          upscale (U), animate (V), or pin-comments.
+          tile for actions: Inspect seed/lens (I), A/B wipe slider, camera rig, 3D stage (C), inpaint
+          brush, branch (B), upscale (U), animate (V), or pin-comments.
         </p>
       )}
 
@@ -845,6 +861,7 @@ export default function GridCanvas({
           );
           const inspectOpen = Boolean(slot.id) && slot.id === inspectFrameId;
           const rigOpen = Boolean(slot.id) && slot.id === rigFrameId;
+          const spatialOpen = Boolean(slot.id) && slot.id === spatialFrameId;
           const inpaintOpen = Boolean(slot.id) && slot.id === inpaintFrameId;
           const branchOpen = Boolean(slot.id) && slot.id === branchFrameId;
           const upscaleOpen = Boolean(slot.id) && slot.id === upscaleFrameId;
@@ -854,6 +871,7 @@ export default function GridCanvas({
             comparing ||
             inspectOpen ||
             rigOpen ||
+            spatialOpen ||
             inpaintOpen ||
             branchOpen ||
             upscaleOpen ||
@@ -1056,7 +1074,7 @@ export default function GridCanvas({
                   <div
                     data-testid={`grid-tile-toolbar-${slot.frameIndex}`}
                     data-no-tile-drag="true"
-                    className={`w-fit max-w-full ml-auto flex flex-nowrap items-center justify-end gap-0.5 overflow-x-auto rounded-md bg-black/80 backdrop-blur-sm border border-slate-800/90 px-1 py-0.5 text-[9px] text-white transition-opacity duration-150 pointer-events-none ${
+                    className={`w-fit max-w-full ml-auto flex flex-nowrap items-center justify-end gap-px overflow-x-auto rounded-md bg-black/80 backdrop-blur-sm border border-slate-800/90 px-0.5 py-0.5 text-[9px] text-white transition-opacity duration-150 pointer-events-none ${
                       anyTileControlActive
                         ? "opacity-100"
                         : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100"
@@ -1092,7 +1110,7 @@ export default function GridCanvas({
                             ids.includes(frameId) ? ids.filter((id) => id !== frameId) : [...ids, frameId]
                           );
                         }}
-                        className={`pointer-events-auto shrink-0 rounded border px-1 py-[2px] leading-none flex items-center gap-0.5 cursor-pointer ${
+                        className={`pointer-events-auto shrink-0 rounded border px-0.5 py-[2px] text-[8px] leading-none flex items-center gap-0.5 cursor-pointer ${
                           comparing
                             ? "bg-amber-500/90 border-amber-300 text-black font-semibold"
                             : "bg-black/70 border-slate-700 text-slate-200 hover:border-amber-400"
@@ -1117,6 +1135,23 @@ export default function GridCanvas({
                         }`}
                       >
                         <Camera className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {slot.id && (
+                      <button
+                        type="button"
+                        aria-label={`3D Spatial Camera Stage for slot ${slot.frameIndex}`}
+                        aria-expanded={spatialOpen}
+                        title="3D Spatial Camera Stage (C)"
+                        data-testid={`grid-stage3d-${slot.frameIndex}`}
+                        onClick={() => togglePanel("spatial", slot.id ?? null)}
+                        className={`pointer-events-auto shrink-0 rounded border p-[2px] cursor-pointer ${
+                          spatialOpen
+                            ? "bg-cyan-600 border-cyan-300 text-white"
+                            : "bg-black/70 border-slate-700 text-slate-200 hover:border-cyan-400"
+                        }`}
+                      >
+                        <Orbit className="w-2.5 h-2.5" />
                       </button>
                     )}
                     {slot.id && slot.imageUrl && (
@@ -1218,9 +1253,9 @@ export default function GridCanvas({
                         const target = Number(event.target.value);
                         if (Number.isInteger(target)) swapSlots(slot.frameIndex, target);
                       }}
-                      className="pointer-events-auto shrink-0 w-[50px] rounded bg-black/70 border border-slate-700 text-[9px] leading-none text-slate-200 px-0.5 py-[2px]"
+                      className="pointer-events-auto shrink-0 w-[42px] rounded bg-black/70 border border-slate-700 text-[9px] leading-none text-slate-200 px-0.5 py-[2px]"
                     >
-                      <option value="">Move to…</option>
+                      <option value="">Move…</option>
                       {slots
                         .filter((other) => other.frameIndex !== slot.frameIndex)
                         .map((other) => (
@@ -1263,6 +1298,7 @@ export default function GridCanvas({
             if (nextInspectSlot?.id) setInspectFrameId(nextInspectSlot.id);
           }}
           onOpenRig={() => togglePanel("rig", inspectSlot.id ?? null)}
+          onOpenSpatialStage={() => togglePanel("spatial", inspectSlot.id ?? null)}
           onOpenInpaint={() => togglePanel("inpaint", inspectSlot.id ?? null)}
           onOpenUpscale={() => togglePanel("upscale", inspectSlot.id ?? null)}
           onClose={() => setInspectFrameId(null)}
@@ -1277,6 +1313,7 @@ export default function GridCanvas({
           enabled={canEdit || rigBusy}
           error={rigError}
           onRender={(request) => renderRig(rigSlot, request)}
+          onOpenSpatialStage={() => togglePanel("spatial", rigSlot.id ?? null)}
           onClose={() => {
             setRigFrameId(null);
             setRigError(null);
@@ -1415,6 +1452,21 @@ export default function GridCanvas({
         gridId={gridId}
         projectTitle={projectTitle}
         onClose={() => setShareModalOpen(false)}
+      />
+      <SpatialCameraModal
+        open={Boolean(editable && spatialSlot)}
+        gridId={gridId}
+        slots={slots}
+        initialFrameIndex={spatialSlot?.frameIndex ?? 1}
+        aspectCss={tileAspectCss}
+        busy={rigBusy}
+        enabled={canEdit || rigBusy}
+        error={rigError}
+        onRender={(targetSlot, request) => renderRig(targetSlot, request)}
+        onClose={() => {
+          setSpatialFrameId(null);
+          setRigError(null);
+        }}
       />
     </div>
   );

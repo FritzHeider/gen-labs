@@ -13,6 +13,7 @@ import {
   Copy,
   Info,
   Maximize2,
+  Orbit,
   Tag,
   X,
 } from "lucide-react";
@@ -34,6 +35,7 @@ export interface TileInspectorPanelProps {
   onNavigatePrev?: () => void;
   onNavigateNext?: () => void;
   onOpenRig?: () => void;
+  onOpenSpatialStage?: () => void;
   onOpenInpaint?: () => void;
   onOpenUpscale?: () => void;
   onClose: () => void;
@@ -67,6 +69,7 @@ export default function TileInspectorPanel({
   onNavigatePrev,
   onNavigateNext,
   onOpenRig,
+  onOpenSpatialStage,
   onOpenInpaint,
   onOpenUpscale,
   onClose,
@@ -398,6 +401,17 @@ export default function TileInspectorPanel({
               >
                 <Camera className="w-3.5 h-3.5" />
                 Camera Rig
+              </button>
+            )}
+            {onOpenSpatialStage && (
+              <button
+                type="button"
+                data-testid="inspector-open-stage3d"
+                onClick={onOpenSpatialStage}
+                className="px-2.5 py-1.5 rounded-md bg-cyan-600/20 border border-cyan-400/50 text-xs text-cyan-200 hover:bg-cyan-600/35 cursor-pointer flex items-center gap-1.5"
+              >
+                <Orbit className="w-3.5 h-3.5" />
+                3D Spatial Stage
               </button>
             )}
             {onOpenInpaint && tile.imageUrl && (
