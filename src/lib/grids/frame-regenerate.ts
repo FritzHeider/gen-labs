@@ -275,6 +275,7 @@ async function directRegeneratedFrame(
     schemaName: "GridDirectorOutput",
     preferredProvider: options?.preferredLlmProvider,
     projectId: grid.projectId,
+    gridId: grid.id,
     operation: "grid_director_regenerate",
     fetchFn: options?.fetchFn,
   });
@@ -443,6 +444,7 @@ export async function regenerateGridFrame(
         seed,
         aspectRatio: grid.aspectRatio,
         projectId: grid.projectId,
+        gridId: grid.id,
         preferredProvider: options?.preferredImageProvider,
         fetchFn: options?.fetchFn,
       });

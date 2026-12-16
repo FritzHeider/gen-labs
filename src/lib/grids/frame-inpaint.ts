@@ -362,6 +362,7 @@ export async function inpaintGridFrame(
         prompt: buildInpaintPrompt(body.editPrompt, grid.globalStyleJson),
         seed,
         projectId: grid.projectId,
+        gridId: grid.id,
         preferredProvider: options?.preferredImageProvider,
         fetchFn: options?.fetchFn,
       });

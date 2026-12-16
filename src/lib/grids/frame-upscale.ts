@@ -230,6 +230,7 @@ async function directUpscale(
     schemaName: "UpscaleDirectorOutput",
     preferredProvider: options?.preferredLlmProvider,
     projectId: frame.grid.projectId,
+    gridId: frame.gridId,
     operation: "upscale_llm",
     fetchFn: options?.fetchFn,
   });
@@ -355,6 +356,7 @@ export async function upscaleFrame(
         creativity,
         resemblance,
         projectId: frame.grid.projectId,
+        gridId: frame.gridId,
         fetchFn: options?.fetchFn,
         preferredProvider: options?.preferredImageProvider,
       });

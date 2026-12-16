@@ -241,6 +241,7 @@ async function makeOutput(
     imageUrl: tile.dataUrl,
     outputFormat: "png" as const,
     projectId: frame.grid.projectId,
+    gridId: frame.gridId,
     fetchFn: options?.fetchFn,
     preferredProvider: options?.preferredImageProvider,
   };

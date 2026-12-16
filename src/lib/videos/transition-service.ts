@@ -328,6 +328,7 @@ async function tileAsJpegDataUrl(imageUrl: string, options: TransitionServiceOpt
 interface RenderJobInput {
   id: string;
   projectId: string;
+  gridId: string;
   durationSeconds: number;
   render: TransitionRender;
 }
@@ -357,6 +358,7 @@ async function runRenderJob(input: RenderJobInput, options: TransitionServiceOpt
       durationSeconds: providerDurationFor(input.durationSeconds),
       cfgScale: render.cfgScale,
       projectId: input.projectId,
+      gridId: input.gridId,
       fetchFn: options?.fetchFn,
     });
     render = {
@@ -534,6 +536,7 @@ export async function createTransition(
         schemaName: "video_director_output",
         operation: "video_llm",
         projectId,
+        gridId: startFrame.gridId,
         fetchFn: options?.fetchFn,
       });
       director = completion.data;
@@ -575,7 +578,10 @@ export async function createTransition(
       status: "generating",
     });
 
-    const job = runRenderJob({ id: row.id, projectId, durationSeconds: body.durationSeconds, render }, options).finally(
+    const job = runRenderJob(
+      { id: row.id, projectId, gridId: startFrame.gridId, durationSeconds: body.durationSeconds, render },
+      options
+    ).finally(
       () => {
         jobs.delete(row.id);
       }

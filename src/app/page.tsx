@@ -14,6 +14,7 @@ import {
   GitBranch,
   CornerLeftUp,
   Clapperboard,
+  BarChart3,
   X,
 } from "lucide-react";
 import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
@@ -24,6 +25,7 @@ import GridCanvas, {
 } from "@/components/canvas/GridCanvas";
 import PinboardPanel from "@/components/pinboard/PinboardPanel";
 import ScriptImporterModal, { ScriptGridsCreatedPayload } from "@/components/scripts/ScriptImporterModal";
+import TelemetryDashboardModal from "@/components/telemetry/TelemetryDashboardModal";
 import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
 
 interface CustomPresetOption {
@@ -210,6 +212,7 @@ export default function StudioHomePage() {
 
   const [lineage, setLineage] = useState<GridLineage | null>(null);
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
+  const [telemetryModalOpen, setTelemetryModalOpen] = useState(false);
   const [activeScriptBreakdown, setActiveScriptBreakdown] = useState<ActiveScriptBreakdown | null>(null);
   /** Counts finished generations; the pinboard reloads the project's grids when it changes. */
   const [gridListVersion, setGridListVersion] = useState(0);
@@ -731,6 +734,15 @@ export default function StudioHomePage() {
         </div>
 
         <div className="flex items-center gap-4 text-xs text-slate-400">
+          <button
+            type="button"
+            data-testid="open-telemetry-dashboard"
+            onClick={() => setTelemetryModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 font-medium cursor-pointer transition"
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Telemetry &amp; Credits</span>
+          </button>
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/60">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
             <span>Real-time SSE Active</span>
@@ -1121,6 +1133,14 @@ export default function StudioHomePage() {
         disabled={isGenerating}
         onClose={() => setScriptModalOpen(false)}
         onGridsCreated={handleScriptGridsCreated}
+      />
+
+      <TelemetryDashboardModal
+        open={telemetryModalOpen}
+        projectId={projectId}
+        activeGridId={activeGridId}
+        refreshKey={gridListVersion}
+        onClose={() => setTelemetryModalOpen(false)}
       />
     </div>
   );

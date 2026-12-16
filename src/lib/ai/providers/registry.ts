@@ -71,6 +71,7 @@ export class AIProviderRegistry {
   public async executeWithFailover<
     TOpts extends {
       projectId?: string | null;
+      gridId?: string | null;
       preferredProvider?: AIProviderName;
       fetchFn?: typeof fetch;
     },
@@ -131,6 +132,7 @@ export class AIProviderRegistry {
           try {
             await logProviderUsage({
               projectId: options.projectId,
+              gridId: options.gridId,
               operation,
               provider: providerName,
               latencyMs,
@@ -154,6 +156,7 @@ export class AIProviderRegistry {
         try {
           await logProviderUsage({
             projectId: options.projectId,
+            gridId: options.gridId,
             operation,
             provider: providerName,
             latencyMs,

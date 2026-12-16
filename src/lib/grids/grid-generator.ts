@@ -42,6 +42,7 @@ export interface GridPlanResult {
   model: string;
   latencyMs: number;
   estimatedUsd: number;
+  usageLogIds?: string[];
 }
 
 /**
@@ -152,6 +153,8 @@ export async function generateStructuredGridPlan(
     directorImageUrl?: string;
     /** How stored pictures are loaded for the director (media store, fetch, host resolver). */
     loadOptions?: AssetLoadOptions;
+    /** Grid ID for telemetry attribution when known before planning. */
+    gridId?: string | null;
     /** Name of the operation in the usage log. Default `grid_director_plan`. */
     operation?: string;
   }
@@ -207,6 +210,7 @@ export async function generateStructuredGridPlan(
     schemaName: "GridDirectorOutput",
     preferredProvider: extra?.preferredProvider,
     projectId: options.projectId,
+    gridId: extra?.gridId,
     operation: extra?.operation ?? "grid_director_plan",
     fetchFn: extra?.fetchFn,
     model: extra?.model,
@@ -233,6 +237,7 @@ export async function generateStructuredGridPlan(
     model: completion.model,
     latencyMs: completion.latencyMs,
     estimatedUsd: completion.estimatedUsd,
+    usageLogIds: completion.usageLogIds,
   };
 }
 
@@ -440,6 +445,7 @@ export async function startGridTileGeneration(
               seed: frame.seed ?? undefined,
               aspectRatio: grid.aspectRatio,
               projectId: grid.projectId,
+              gridId: grid.id,
               preferredProvider: options?.preferredProvider,
               fetchFn: options?.fetchFn,
             });

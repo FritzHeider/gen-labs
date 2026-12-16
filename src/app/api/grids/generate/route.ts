@@ -118,7 +118,7 @@ export async function POST(req: NextRequest | Request) {
     try {
       planResult = await generateStructuredGridPlan(
         { ...data, workflowPreset },
-        { customSlots, assetTokens }
+        { customSlots, assetTokens, gridId: grid.id }
       );
 
       const dimensions = getDimensionsForAspectRatio(data.aspectRatio);

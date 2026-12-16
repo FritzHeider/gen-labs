@@ -25,6 +25,7 @@ import {
 } from "@/lib/db/repositories/grid-repository";
 import { updateFrameByGridAndIndex } from "@/lib/db/repositories/frame-repository";
 import { getProjectById } from "@/lib/db/repositories/project-repository";
+import { assignUsageLogsToGrid } from "@/lib/db/repositories/telemetry-repository";
 import { getMediaStore, MediaStore } from "@/lib/storage/media-store";
 import { aiRequestError, parseLockedStyleAnchor, splitPromptClauses } from "./frame-regenerate";
 import { gridStreamManager } from "./grid-events";
@@ -444,6 +445,9 @@ export async function branchGridFromFrame(
     status: "generating",
     frames,
   });
+  if (planResult.usageLogIds?.length) {
+    await assignUsageLogsToGrid(planResult.usageLogIds, child.id);
+  }
   gridStreamManager.markActive(child.id);
 
   const savedKeys: string[] = [];
@@ -648,6 +652,9 @@ export async function createPinboardGrid(
     status: "generating",
     frames,
   });
+  if (planResult?.usageLogIds?.length) {
+    await assignUsageLogsToGrid(planResult.usageLogIds, grid.id);
+  }
   gridStreamManager.markActive(grid.id);
 
   const savedKeys: string[] = [];

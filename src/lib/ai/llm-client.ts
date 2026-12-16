@@ -27,6 +27,7 @@ export interface StructuredCompletionOptions<T> {
   schemaName?: string;
   preferredProvider?: "openai" | "anthropic";
   projectId?: string | null;
+  gridId?: string | null;
   operation?: string;
   fetchFn?: typeof fetch;
   model?: string;
@@ -41,6 +42,7 @@ export interface StructuredCompletionResult<T> {
   model: string;
   latencyMs: number;
   estimatedUsd: number;
+  usageLogIds?: string[];
 }
 
 /** What one provider attempt yields; the caller adds the measured latency. */
@@ -348,6 +350,7 @@ export async function generateStructuredCompletion<T>(
     options.preferredProvider === "anthropic" ? ["anthropic", "openai"] : ["openai", "anthropic"];
 
   const errors: string[] = [];
+  const usageLogIds: string[] = [];
 
   for (const provider of providerOrder) {
     const apiKey = provider === "openai" ? openAiKey : anthropicKey;
@@ -358,7 +361,18 @@ export async function generateStructuredCompletion<T>(
     const elapsedMs = () => Math.round(performance.now() - startedAt);
     const logUsage = async (latencyMs: number, estimatedUsd: number, success: boolean) => {
       try {
-        await logProviderUsage({ projectId: options.projectId, operation, provider, latencyMs, estimatedUsd, success });
+        const created = await logProviderUsage({
+          projectId: options.projectId,
+          gridId: options.gridId,
+          operation,
+          provider,
+          latencyMs,
+          estimatedUsd,
+          success,
+        });
+        if (created?.id) {
+          usageLogIds.push(created.id);
+        }
       } catch {
         // Telemetry must not fail the completion
       }
@@ -372,7 +386,7 @@ export async function generateStructuredCompletion<T>(
       );
       const result: StructuredCompletionResult<T> = { ...attempt, latencyMs: elapsedMs() };
       await logUsage(result.latencyMs, result.estimatedUsd, true);
-      return result;
+      return { ...result, usageLogIds };
     } catch (err: unknown) {
       const latencyMs = elapsedMs();
       // A broken base URL setting is our own misconfiguration, not a provider failure

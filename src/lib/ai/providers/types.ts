@@ -40,6 +40,7 @@ export interface GenerateImageOptions {
   guidanceScale?: number;
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -73,6 +74,7 @@ export interface UpscaleTileOptions {
   resemblance?: number;
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -100,6 +102,7 @@ export interface InpaintTileOptions {
   seed?: number;
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -120,6 +123,7 @@ export interface EstimateDepthOptions {
   outputFormat?: "png" | "raw";
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -140,6 +144,7 @@ export interface RemoveBackgroundOptions {
   outputFormat?: "png" | "webp";
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -166,6 +171,7 @@ export interface GenerateVideoOptions {
   cfgScale?: number;
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }
@@ -188,6 +194,7 @@ export interface GenerateFoleyOptions {
   referenceVideoUrl?: string;
   model?: string;
   projectId?: string | null;
+  gridId?: string | null;
   fetchFn?: typeof fetch;
   preferredProvider?: AIProviderName;
 }

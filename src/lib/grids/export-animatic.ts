@@ -391,6 +391,7 @@ export async function exportGridAnimatic(
       prompt: foleyPrompt,
       durationSeconds: totalDurationSeconds,
       projectId: grid.projectId,
+      gridId: grid.id,
       fetchFn: deps.fetchFn,
     });
 

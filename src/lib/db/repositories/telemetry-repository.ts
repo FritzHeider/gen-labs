@@ -2,6 +2,7 @@ import { prisma } from "../prisma";
 
 export interface LogProviderUsageInput {
   projectId?: string | null;
+  gridId?: string | null;
   operation: "grid_llm" | "tile_image" | "tile_inpaint" | "upscale_4k" | "video_gen" | "foley_audio" | string;
   provider: "openai" | "anthropic" | "fal" | "replicate" | string;
   latencyMs: number;
@@ -13,6 +14,7 @@ export async function logProviderUsage(data: LogProviderUsageInput) {
   return prisma.providerUsageLog.create({
     data: {
       projectId: data.projectId ?? null,
+      gridId: data.gridId ?? null,
       operation: data.operation,
       provider: data.provider,
       latencyMs: data.latencyMs,
@@ -20,6 +22,15 @@ export async function logProviderUsage(data: LogProviderUsageInput) {
       success: data.success ?? true,
     },
   });
+}
+
+export async function assignUsageLogsToGrid(logIds: string[], gridId: string): Promise<number> {
+  if (logIds.length === 0) return 0;
+  const result = await prisma.providerUsageLog.updateMany({
+    where: { id: { in: logIds } },
+    data: { gridId },
+  });
+  return result.count;
 }
 
 export async function getProjectUsageLogs(projectId: string, limit = 100) {
@@ -78,5 +89,119 @@ export async function getGlobalUsageSummary() {
     totalCalls: logs.length,
     totalEstimatedUsd: Number(totalCost.toFixed(4)),
     avgLatencyMs: avgLatency,
+  };
+}
+
+export interface ProjectTelemetrySnapshotOptions {
+  gridId?: string | null;
+}
+
+export async function getProjectTelemetrySnapshot(
+  projectId: string,
+  options?: ProjectTelemetrySnapshotOptions
+) {
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: {
+      id: true,
+      title: true,
+      studioBrand: true,
+      createdAt: true,
+    },
+  });
+
+  if (!project) {
+    return null;
+  }
+
+  const gridId = options?.gridId ?? null;
+
+  const [grids, usageLogs, videoTransitionsCount, completedSequences] = await Promise.all([
+    prisma.gridGeneration.findMany({
+      where: {
+        projectId,
+        ...(gridId ? { id: gridId } : {}),
+      },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        userPrompt: true,
+        workflowPreset: true,
+        aspectRatio: true,
+        status: true,
+        createdAt: true,
+        frames: {
+          orderBy: { frameIndex: "asc" },
+          select: {
+            id: true,
+            frameIndex: true,
+            imageUrl: true,
+            width: true,
+            height: true,
+            depthMapUrl: true,
+            cutoutImageUrl: true,
+            upscales: {
+              select: {
+                id: true,
+                resolutionTier: true,
+                format: true,
+                faceEnhance: true,
+                width: true,
+                height: true,
+              },
+            },
+          },
+        },
+      },
+    }),
+    prisma.providerUsageLog.findMany({
+      where: {
+        projectId,
+        ...(gridId ? { gridId } : {}),
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    }),
+    prisma.videoTransition.count({
+      where: {
+        projectId,
+        status: "completed",
+        ...(gridId
+          ? {
+              OR: [{ startFrame: { gridId } }, { endFrame: { gridId } }],
+            }
+          : {}),
+      },
+    }),
+    prisma.videoSequence.findMany({
+      where: {
+        projectId,
+        status: "completed",
+      },
+      select: {
+        id: true,
+        frameIdsJson: true,
+      },
+    }),
+  ]);
+
+  let videoSequencesCount = completedSequences.length;
+  if (gridId) {
+    const gridFrameIds = new Set(grids.flatMap((grid) => grid.frames.map((frame) => frame.id)));
+    videoSequencesCount = completedSequences.filter((seq) => {
+      try {
+        const parsed = JSON.parse(seq.frameIdsJson);
+        return Array.isArray(parsed) && parsed.some((id) => typeof id === "string" && gridFrameIds.has(id));
+      } catch {
+        return false;
+      }
+    }).length;
+  }
+
+  return {
+    project,
+    grids,
+    usageLogs,
+    videoTransitionsCount,
+    videoSequencesCount,
   };
 }

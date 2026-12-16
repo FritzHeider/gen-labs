@@ -18,6 +18,7 @@ import { assertLlmConfigured, generateStructuredCompletion, LlmProvider } from "
 import { assertImageProviderConfigured } from "@/lib/ai/providers/registry";
 import { normalizeAssetPresence } from "@/lib/assets/presence";
 import { getProjectById } from "@/lib/db/repositories/project-repository";
+import { assignUsageLogsToGrid } from "@/lib/db/repositories/telemetry-repository";
 import {
   createScriptBreakdownWithGrids,
   listScriptBreakdownsByProject,
@@ -284,6 +285,7 @@ export async function parseScriptToGrids(
     scene: ScriptSceneBreakdown;
     plan: GridDirectorOutput;
     userPrompt: string;
+    usageLogIds?: string[];
   }> = [];
 
   let totalLatencyMs = stage1.latencyMs;
@@ -352,6 +354,7 @@ export async function parseScriptToGrids(
       scene,
       plan: enrichedPlan,
       userPrompt: scenePrompt,
+      usageLogIds: planResult.usageLogIds,
     });
   }
 
@@ -415,7 +418,11 @@ export async function parseScriptToGrids(
 
   for (let i = 0; i < persisted.grids.length; i++) {
     const createdGrid = persisted.grids[i];
-    const { scene, plan } = plannedScenes[i];
+    const { scene, plan, usageLogIds } = plannedScenes[i];
+
+    if (usageLogIds?.length) {
+      await assignUsageLogsToGrid(usageLogIds, createdGrid.id);
+    }
 
     gridStreamManager.markActive(createdGrid.id);
     gridStreamManager.publish(createdGrid.id, {
