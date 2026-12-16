@@ -48,6 +48,8 @@ declare module "lucide-react" {
   export const ArrowRight: LucideIcon;
   export const Volume2: LucideIcon;
   export const VolumeX: LucideIcon;
+  export const FileText: LucideIcon;
+  export const Clapperboard: LucideIcon;
 
   const icons: Record<string, LucideIcon>;
   export default icons;

@@ -9,6 +9,7 @@ import {
   AssetLockerToken,
   BranchSource,
   PinboardContext,
+  ScriptSceneContext,
 } from "@/lib/ai/prompts";
 import { generateStructuredCompletion, LlmProvider } from "@/lib/ai/llm-client";
 import { getAssetLockerItemById } from "@/lib/db/repositories/asset-locker-repository";
@@ -145,6 +146,8 @@ export async function generateStructuredGridPlan(
     branchSource?: BranchSource;
     /** Pinboard grid: the fixed frames the director plans around (adds the pinboard block). */
     pinboardContext?: PinboardContext;
+    /** Script-to-Grid scene breakdown: 9 sequential beats mapped to frames 1..9. */
+    scriptSceneContext?: ScriptSceneContext;
     /** Picture shown to the director when the grid itself has no reference image (pinboard). */
     directorImageUrl?: string;
     /** How stored pictures are loaded for the director (media store, fetch, host resolver). */
@@ -187,6 +190,7 @@ export async function generateStructuredGridPlan(
     aspect_ratio: options.aspectRatio ?? "16:9",
     branch_source: extra?.branchSource,
     pinboard_context: extra?.pinboardContext,
+    script_scene_context: extra?.scriptSceneContext,
   };
 
   const userPrompt = buildGridDirectorPrompt(directorRawInput);

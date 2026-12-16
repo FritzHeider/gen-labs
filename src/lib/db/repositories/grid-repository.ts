@@ -45,6 +45,8 @@ export interface CreateGridInput {
   globalStyleJson: string;
   compositeGridUrl?: string | null;
   status?: string;
+  scriptBreakdownId?: string | null;
+  scriptSceneIndex?: number | null;
   frames?: CreateFrameData[];
 }
 
@@ -69,7 +71,7 @@ export const gridWithRelationsInclude = {
   project: true,
 };
 
-function buildFrameCreateData(frames: CreateFrameData[], anchorSlot: number) {
+export function buildFrameCreateData(frames: CreateFrameData[], anchorSlot: number) {
   return frames.map((frame, idx) => ({
     frameIndex: frame.frameIndex ?? idx + 1,
     gridCoordinate: frame.gridCoordinate ?? DEFAULT_GRID_COORDINATES[idx] ?? `(${Math.floor(idx / 3)},${idx % 3})`,
@@ -126,6 +128,8 @@ export async function createGrid(data: CreateGridInput) {
       globalStyleJson: data.globalStyleJson,
       compositeGridUrl: data.compositeGridUrl ?? null,
       status: data.status ?? "completed",
+      scriptBreakdownId: data.scriptBreakdownId ?? null,
+      scriptSceneIndex: data.scriptSceneIndex ?? null,
       ...(framesToCreate
         ? {
             frames: {

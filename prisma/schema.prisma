@@ -15,9 +15,10 @@ model Project {
   createdAt   DateTime            @default(now())
   updatedAt   DateTime            @updatedAt
   grids       GridGeneration[]
-  videos      VideoTransition[]
-  sequences   VideoSequence[]
-  shareLinks  ShareLink[]
+  videos           VideoTransition[]
+  sequences        VideoSequence[]
+  scriptBreakdowns ScriptBreakdown[]
+  shareLinks       ShareLink[]
   usageLogs   ProviderUsageLog[]
 }
 
@@ -42,6 +43,9 @@ model GridGeneration {
   globalStyleJson   String
   compositeGridUrl  String?
   status            String               @default("completed")
+  scriptBreakdownId String?
+  scriptBreakdown   ScriptBreakdown?     @relation(fields: [scriptBreakdownId], references: [id], onDelete: SetNull)
+  scriptSceneIndex  Int?
   createdAt         DateTime             @default(now())
   frames            GridFrame[]
   history           GridActionHistory[]
@@ -141,6 +145,21 @@ model VideoSequence {
   renderJson         String   @default("{}")
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
+}
+
+model ScriptBreakdown {
+  id             String           @id @default(cuid())
+  projectId      String
+  project        Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  title          String
+  scriptFormat   String           @default("auto")
+  scriptText     String
+  workflowPreset String           @default("narrative_storyboard")
+  aspectRatio    String           @default("16:9")
+  colorLut       String           @default("Natural")
+  breakdownJson  String
+  createdAt      DateTime         @default(now())
+  grids          GridGeneration[]
 }
 
 model AssetLockerItem {

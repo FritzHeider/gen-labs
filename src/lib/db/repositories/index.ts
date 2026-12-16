@@ -8,3 +8,4 @@ export * from "./asset-locker-repository";
 export * from "./preset-repository";
 export * from "./comment-repository";
 export * from "./telemetry-repository";
+export * from "./script-repository";

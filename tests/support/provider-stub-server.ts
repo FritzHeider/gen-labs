@@ -11,12 +11,15 @@ import {
   BRANCH_REQUEST_MARKER,
   PINBOARD_REQUEST_MARKER,
   REGENERATION_REQUEST_MARKER,
+  SCRIPT_SCENE_REQUEST_MARKER,
   STYLE_DNA_FIXTURE,
   buildBranchFixture,
   buildUpscaleDirectorFixture,
   buildVideoDirectorFixture,
   buildPinboardFixture,
   buildRegenerationFixture,
+  buildScriptBreakdownFixture,
+  buildScriptSceneGridFixture,
 } from "./llm-fixtures";
 
 /**
@@ -508,8 +511,10 @@ function llmFixtureFor(systemPrompt: string, userMessage: string): unknown {
     if (userMessage.includes(REGENERATION_REQUEST_MARKER)) return buildRegenerationFixture(userMessage);
     if (userMessage.includes(BRANCH_REQUEST_MARKER)) return buildBranchFixture(userMessage);
     if (userMessage.includes(PINBOARD_REQUEST_MARKER)) return buildPinboardFixture(userMessage);
+    if (userMessage.includes(SCRIPT_SCENE_REQUEST_MARKER)) return buildScriptSceneGridFixture(userMessage);
     return GRID_DIRECTOR_FIXTURE;
   }
+  if (/Script Supervisor/.test(systemPrompt)) return buildScriptBreakdownFixture(userMessage);
   if (/Specialist Visual Stylist/.test(systemPrompt)) return STYLE_DNA_FIXTURE;
   if (/Upscale Director/.test(systemPrompt)) return buildUpscaleDirectorFixture(userMessage);
   if (/Image-to-Video Transition Orchestrator/.test(systemPrompt)) return buildVideoDirectorFixture(userMessage);

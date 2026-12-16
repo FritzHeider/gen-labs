@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  DetectedScriptFormatEnum,
+  SCRIPT_SCENE_REQUEST_MARKER,
+  ScriptBeatSchema,
+  ScriptGlobalContinuitySchema,
+} from "./script-breakdown";
 
 /**
  * GridForge Studio V2 — Core Visual Director & Cinematography Engine
@@ -253,13 +259,28 @@ export const PinnedFrameSchema = z.object({
 });
 export type PinnedFrame = z.infer<typeof PinnedFrameSchema>;
 
-/** Pinboard "Best-Of" grid: frames picked from other grids, and where they came from. */
+/** Pinboard grid: frames picked from other grids, and where they came from. */
 export const PinboardContextSchema = z.object({
   pinned_frames: z.array(PinnedFrameSchema).min(1).max(8),
   source_style_anchors: z.array(LockedStyleAnchorSchema),
   source_prompts: z.array(z.string()),
 });
 export type PinboardContext = z.infer<typeof PinboardContextSchema>;
+
+/** Script-to-Grid breakdown context for one sequential scene (9 beats mapped to frames 1..9). */
+export const ScriptSceneContextSchema = z.object({
+  script_title: z.string().min(1),
+  detected_format: DetectedScriptFormatEnum,
+  scene_index: z.number().int().min(1).max(6),
+  total_scenes: z.number().int().min(1).max(6),
+  scene_title: z.string().min(1),
+  scene_summary: z.string().min(1),
+  location_and_time: z.string().min(1),
+  dialogue_or_vo: z.string().default(""),
+  global_continuity: ScriptGlobalContinuitySchema,
+  beats: z.array(ScriptBeatSchema).length(9),
+});
+export type ScriptSceneContext = z.infer<typeof ScriptSceneContextSchema>;
 
 export const GridDirectorInputSchema = z.object({
   user_prompt: z.string().optional(),
@@ -281,6 +302,8 @@ export const GridDirectorInputSchema = z.object({
   branch_source: BranchSourceSchema.optional(),
   /** Pinboard grid with fewer than 9 picked frames: the fixed frames the director plans around. */
   pinboard_context: PinboardContextSchema.optional(),
+  /** Script-to-Grid scene breakdown: 9 sequential beats mapped to frames 1..9. */
+  script_scene_context: ScriptSceneContextSchema.optional(),
 });
 export type GridDirectorInput = z.infer<typeof GridDirectorInputSchema>;
 export type GridDirectorRawInput = z.input<typeof GridDirectorInputSchema>;
@@ -473,6 +496,32 @@ export function buildGridDirectorPrompt(rawInput: z.input<typeof GridDirectorInp
     });
     lines.push(
       `INSTRUCTION: Return all 9 frames and one global_style_anchor that unifies the source grids. Repeat the pinned frames as given. Frames ${openSlots.join(", ")} are new shots that complement the pinned ones and repeat none of them.`
+    );
+  } else if (input.script_scene_context) {
+    const ctx = input.script_scene_context;
+    lines.push(`\n${SCRIPT_SCENE_REQUEST_MARKER}`);
+    lines.push(`Script Title: "${ctx.script_title}"`);
+    lines.push(`Detected Format: ${ctx.detected_format}`);
+    lines.push(`Scene ${ctx.scene_index} of ${ctx.total_scenes}: "${ctx.scene_title}"`);
+    lines.push(`Location & Time: ${ctx.location_and_time}`);
+    lines.push(`Scene Summary: ${ctx.scene_summary}`);
+    if (ctx.dialogue_or_vo.trim().length > 0) {
+      lines.push(`Scene Dialogue / Voiceover: "${ctx.dialogue_or_vo.trim()}"`);
+    }
+    lines.push("Global Continuity Anchor across all scenes:");
+    lines.push(`  subject_dna: ${ctx.global_continuity.subject_dna}`);
+    lines.push(`  environment_dna: ${ctx.global_continuity.environment_dna}`);
+    lines.push(`  lighting_and_lut: ${ctx.global_continuity.lighting_and_lut}`);
+    lines.push(`  visual_style: ${ctx.global_continuity.visual_style}`);
+    lines.push("9 Sequential Storyboard Beats (map Beat 1..9 onto Frame 1..9):");
+    for (const beat of [...ctx.beats].sort((a, b) => a.beat_index - b.beat_index)) {
+      const cue = beat.dialogue_cue.trim().length > 0 ? ` | Cue: "${beat.dialogue_cue.trim()}"` : "";
+      lines.push(
+        `- Beat ${beat.beat_index} (${beat.beat_title}): ${beat.visual_action} | Camera: ${beat.camera_suggestion} | Mood: ${beat.mood}${cue}`
+      );
+    }
+    lines.push(
+      `INSTRUCTION: Map beats 1 through 9 chronologically onto frames 1 through 9 while preserving cross-scene global continuity, the active workflow_preset (${input.workflow_preset}), custom_preset_slots, asset_locker_tokens, color_lut, and aspect_ratio.`
     );
   } else {
     lines.push(

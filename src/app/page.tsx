@@ -13,6 +13,8 @@ import {
   Maximize2,
   GitBranch,
   CornerLeftUp,
+  Clapperboard,
+  X,
 } from "lucide-react";
 import AssetLockerPanel, { AssetSelection } from "@/components/assets/AssetLockerPanel";
 import GridCanvas, {
@@ -21,6 +23,7 @@ import GridCanvas, {
   slotsFromFrames,
 } from "@/components/canvas/GridCanvas";
 import PinboardPanel from "@/components/pinboard/PinboardPanel";
+import ScriptImporterModal, { ScriptGridsCreatedPayload } from "@/components/scripts/ScriptImporterModal";
 import SequencePanel, { SequencePanelTile } from "@/components/video/SequencePanel";
 
 interface CustomPresetOption {
@@ -57,6 +60,20 @@ interface GridLineage {
   parent: { id: string; userPrompt: string } | null;
   branchedFromSlot: number | null;
   children: Array<{ id: string; userPrompt: string; branchedFromSlot: number | null }>;
+}
+
+interface ActiveScriptBreakdown {
+  breakdownId: string;
+  scriptTitle: string;
+  detectedFormat: string;
+  grids: Array<{
+    gridId: string;
+    sceneIndex: number;
+    sceneTitle: string;
+    sceneSummary: string;
+    streamUrl: string;
+    status: string;
+  }>;
 }
 
 function lineageFromGrid(grid: StoredGrid): GridLineage {
@@ -183,6 +200,8 @@ export default function StudioHomePage() {
   );
 
   const [lineage, setLineage] = useState<GridLineage | null>(null);
+  const [scriptModalOpen, setScriptModalOpen] = useState(false);
+  const [activeScriptBreakdown, setActiveScriptBreakdown] = useState<ActiveScriptBreakdown | null>(null);
   /** Counts finished generations; the pinboard reloads the project's grids when it changes. */
   const [gridListVersion, setGridListVersion] = useState(0);
 
@@ -334,6 +353,14 @@ export default function StudioHomePage() {
 
       handle("grid_completed", () => {
         setGenerationStatus("Grid Generation Complete (9/9 Tiles + Contact Sheet Ready)");
+        setActiveScriptBreakdown((prev) =>
+          prev
+            ? {
+                ...prev,
+                grids: prev.grids.map((g) => (g.gridId === gridId ? { ...g, status: "completed" } : g)),
+              }
+            : null
+        );
         finish();
         // Load the stored frames: their ids are what reorder, undo/redo and restore work with
         loadLineage(gridId)
@@ -360,6 +387,14 @@ export default function StudioHomePage() {
           failed.length > 0
             ? `Grid generation failed (${failed.length} of 9 tiles failed)`
             : "Grid generation failed"
+        );
+        setActiveScriptBreakdown((prev) =>
+          prev
+            ? {
+                ...prev,
+                grids: prev.grids.map((g) => (g.gridId === gridId ? { ...g, status: "failed" } : g)),
+              }
+            : null
         );
         markUnfinishedSlotsIdle();
         finish();
@@ -439,6 +474,14 @@ export default function StudioHomePage() {
         setLineage(lineageFromGrid(grid));
         setGridAspectRatio(grid.aspectRatio);
         setCompositeUrl(grid.compositeGridUrl ?? null);
+        setActiveScriptBreakdown((prev) =>
+          prev
+            ? {
+                ...prev,
+                grids: prev.grids.map((g) => (g.gridId === grid.id ? { ...g, status: grid.status } : g)),
+              }
+            : null
+        );
         const frames = Array.isArray(grid.frames) ? grid.frames : [];
         const stored = slotsFromFrames(frames);
         setSlots(
@@ -609,6 +652,37 @@ export default function StudioHomePage() {
     []
   );
 
+  const handleScriptGridsCreated = useCallback(
+    (payload: ScriptGridsCreatedPayload) => {
+      setActiveScriptBreakdown({
+        breakdownId: payload.breakdownId,
+        scriptTitle: payload.scriptTitle,
+        detectedFormat: payload.detectedFormat,
+        grids: payload.grids.map((g) => ({
+          gridId: g.gridId,
+          sceneIndex: g.sceneIndex,
+          sceneTitle: g.sceneTitle,
+          sceneSummary: g.sceneSummary,
+          streamUrl: g.streamUrl,
+          status: g.status,
+        })),
+      });
+      setGridListVersion((version) => version + 1);
+
+      const first = payload.grids[0];
+      if (first) {
+        showStartedGrid({
+          gridId: first.gridId,
+          streamUrl: first.streamUrl,
+          aspectRatio: first.aspectRatio,
+          plannedFrames: Array.isArray(first.plan?.frames) ? first.plan?.frames : undefined,
+          status: `Script "${payload.scriptTitle}": Scene ${first.sceneIndex} (${first.sceneTitle}) streaming...`,
+        });
+      }
+    },
+    [showStartedGrid]
+  );
+
   const gridEditable =
     !isGenerating &&
     activeGridId !== null &&
@@ -653,10 +727,21 @@ export default function StudioHomePage() {
         {/* Left Column: Director Controls */}
         <div className="lg:col-span-4 space-y-6">
           <div className="bg-slate-900/80 rounded-xl border border-slate-800 p-5 space-y-4 shadow-xl">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-              <Camera className="w-4 h-4 text-indigo-400" />
-              Director Prompt Engine
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                <Camera className="w-4 h-4 text-indigo-400" />
+                Director Prompt Engine
+              </h2>
+              <button
+                type="button"
+                onClick={() => setScriptModalOpen(true)}
+                data-testid="open-script-importer"
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/25 text-xs font-medium flex items-center gap-1.5 cursor-pointer transition"
+              >
+                <Clapperboard className="w-3.5 h-3.5" />
+                <span>Script to Grids</span>
+              </button>
+            </div>
 
             {/* Prompt Textarea */}
             <div className="space-y-1.5">
@@ -810,6 +895,69 @@ export default function StudioHomePage() {
 
         {/* Right Column: Progressive 3×3 Canvas & Contact Sheet */}
         <div className="lg:col-span-8 space-y-6">
+          {/* Sequential Script Storyboard Strip */}
+          {activeScriptBreakdown && (
+            <nav
+              aria-label="Sequential script storyboard scenes"
+              data-testid="script-sequence-strip"
+              className="bg-slate-900/80 rounded-xl border border-indigo-500/30 px-4 py-3 space-y-2.5 shadow-lg"
+            >
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2 text-xs text-slate-200 min-w-0">
+                  <Clapperboard className="w-4 h-4 text-indigo-400 shrink-0" />
+                  <span className="font-semibold truncate">{activeScriptBreakdown.scriptTitle}</span>
+                  <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] uppercase tracking-wider text-indigo-300">
+                    {activeScriptBreakdown.detectedFormat}
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    ({activeScriptBreakdown.grids.length} sequential scene
+                    {activeScriptBreakdown.grids.length === 1 ? "" : "s"})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveScriptBreakdown(null)}
+                  aria-label="Dismiss script sequence strip"
+                  className="p-1 rounded text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {activeScriptBreakdown.grids.map((scene) => {
+                  const isActive = scene.gridId === activeGridId;
+                  return (
+                    <button
+                      key={scene.gridId}
+                      type="button"
+                      data-testid={`script-scene-tab-${scene.sceneIndex}`}
+                      onClick={() => void openGrid(scene.gridId)}
+                      title={scene.sceneSummary}
+                      className={`px-3 py-1.5 rounded-lg border text-xs flex items-center gap-2 cursor-pointer transition ${
+                        isActive
+                          ? "bg-indigo-600/25 border-indigo-400 text-white font-medium"
+                          : "bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          scene.status === "completed"
+                            ? "bg-emerald-400"
+                            : scene.status === "failed"
+                              ? "bg-rose-400"
+                              : "bg-amber-400 animate-pulse"
+                        }`}
+                      />
+                      <span>
+                        Scene {scene.sceneIndex}: {scene.sceneTitle}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          )}
+
           {/* Branch lineage of the grid on the canvas */}
           {shownLineage && (shownLineage.parent || shownLineage.children.length > 0) && (
             <nav
@@ -931,6 +1079,22 @@ export default function StudioHomePage() {
           )}
         </div>
       </main>
+
+      <ScriptImporterModal
+        open={scriptModalOpen}
+        projectId={projectId}
+        ensureProject={async () => {
+          if (projectId) return projectId;
+          const id = await ensureProjectId();
+          setProjectId(id);
+          return id;
+        }}
+        customPresets={customPresets}
+        assetSelection={assetSelection}
+        disabled={isGenerating}
+        onClose={() => setScriptModalOpen(false)}
+        onGridsCreated={handleScriptGridsCreated}
+      />
     </div>
   );
 }
