@@ -113,7 +113,7 @@ Open `http://localhost:3000`.
 | `npm run typecheck` | Run TypeScript compiler check (`tsc --noEmit`) |
 | `npm run lint` | Run ESLint (`next lint`) |
 | `npm run test` | Run Vitest unit and API integration suite (`tests/unit`, `tests/api`) |
-| `npm run test:e2e` | Run Playwright E2E suite (`tests/e2e`) against `next start` + local provider stub server |
+| `npm run test:e2e` | Run Playwright E2E suite (`tests/e2e`) against `next start` + local provider stub server. The production bundle is rebuilt whenever `src/`, the Prisma schema or the build configuration changed since the harness last built it; `E2E_FORCE_BUILD=1` always rebuilds |
 
 ---
 
