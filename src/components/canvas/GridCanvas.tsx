@@ -9,6 +9,7 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  FileText,
   Film,
   GitBranch,
   GripVertical,
@@ -26,6 +27,7 @@ import BranchPanel, { BranchRequest } from "./BranchPanel";
 import CameraRigPanel, { CameraRigRequest } from "./CameraRigPanel";
 import UpscalePanel from "./UpscalePanel";
 import TransitionPanel from "@/components/video/TransitionPanel";
+import ExportPdfModal from "./ExportPdfModal";
 import { UpscaleRowLike, pickBestUpscale } from "@/lib/grids/upscale-plan";
 import { derivedBadgeLabel } from "@/lib/grids/derived-plan";
 
@@ -108,6 +110,8 @@ export interface GridCanvasProps {
   tileAspectCss: string;
   /** True once the grid is completed and nothing is generating: tiles can then be moved. */
   editable: boolean;
+  projectTitle?: string;
+  studioBrand?: string;
   /** Called with the server's new layout after a reorder, undo, redo or restore. */
   onLayoutChange: (layout: { slots: GridSlotState[]; compositeGridUrl: string; anchorSlot: number }) => void;
   onError: (message: string | null) => void;
@@ -171,6 +175,8 @@ export default function GridCanvas({
   slots,
   tileAspectCss,
   editable,
+  projectTitle,
+  studioBrand,
   onLayoutChange,
   onError,
   onBranch,
@@ -198,6 +204,7 @@ export default function GridCanvas({
   /** Frame id of the tile whose upscale / export panel is open. */
   const [upscaleFrameId, setUpscaleFrameId] = useState<string | null>(null);
   const [transitionFrameId, setTransitionFrameId] = useState<string | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   /** Stored upscale exports per frame id, as the grid endpoint lists them (for the tile badges). */
   const [upscalesByFrame, setUpscalesByFrame] = useState<Record<string, UpscaleRowLike[]>>({});
   /** Depth map / cutout URLs per frame id, as the grid endpoint lists them (for the tile badges). */
@@ -275,6 +282,7 @@ export default function GridCanvas({
     setBranchError(null);
     setUpscaleFrameId(null);
     setTransitionFrameId(null);
+    setExportModalOpen(false);
     setUpscalesByFrame({});
     setDerivedByFrame({});
     setShowingBefore([]);
@@ -604,6 +612,21 @@ export default function GridCanvas({
               ZIP
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setExportModalOpen(true)}
+            disabled={!editable || !gridId}
+            title={
+              editable && gridId
+                ? "Export annotated PDF shot-list or custom branded contact sheet"
+                : "Available once the grid is completed"
+            }
+            data-testid="grid-export-pdf-open"
+            className={`${zipClass} hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer`}
+          >
+            <FileText className="w-3.5 h-3.5 text-cyan-400" />
+            PDF / Sheet
+          </button>
           {gridId && <span className="text-xs text-slate-500 font-mono">Grid #{gridId.slice(-8)}</span>}
         </div>
       </div>
@@ -1014,6 +1037,13 @@ export default function GridCanvas({
           </ul>
         </div>
       )}
+      <ExportPdfModal
+        open={exportModalOpen}
+        gridId={gridId}
+        defaultProjectTitle={projectTitle}
+        defaultStudioBrand={studioBrand}
+        onClose={() => setExportModalOpen(false)}
+      />
     </div>
   );
 }

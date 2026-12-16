@@ -16,3 +16,4 @@ export * from "./frame-upscale";
 export * from "./derived-plan";
 export * from "./frame-derived";
 export * from "./grid-download";
+export * from "./export-pdf";

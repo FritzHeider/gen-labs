@@ -97,6 +97,7 @@ export interface ContactSheetHeader {
   aspectRatio?: string;
   date?: string;
   gridId?: string;
+  studioLogo?: Buffer | Uint8Array;
 }
 
 export interface TileAnnotation {
@@ -183,16 +184,18 @@ export async function generateContactSheet(
     const ar = escapeXml(h.aspectRatio || '16:9');
     const date = escapeXml(h.date || new Date().toISOString().slice(0, 10));
     const gridId = escapeXml(h.gridId || 'GRID-01');
+    const hasLogo = Boolean(h.studioLogo && h.studioLogo.byteLength > 0);
+    const textX = hasLogo ? 104 : 20;
 
     const headerSvg = `
       <svg width="${gridWidth}" height="${headerHeight}" viewBox="0 0 ${gridWidth} ${headerHeight}" xmlns="http://www.w3.org/2000/svg">
         <rect width="${gridWidth}" height="${headerHeight}" rx="8" fill="#141824" stroke="#252d43" stroke-width="1.5"/>
         <line x1="0" y1="${headerHeight - 2}" x2="${gridWidth}" y2="${headerHeight - 2}" stroke="#00f0ff" stroke-width="2"/>
         <!-- Studio Brand -->
-        <text x="20" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="800" letter-spacing="2" fill="#00f0ff">${brand.toUpperCase()}</text>
+        <text x="${textX}" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="800" letter-spacing="2" fill="#00f0ff">${brand.toUpperCase()}</text>
         <!-- Project Title -->
-        <text x="20" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#ffffff">${title.toUpperCase()}</text>
-        <text x="20" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8896b3">DIR: ${director} • GRID: ${gridId}</text>
+        <text x="${textX}" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#ffffff">${title.toUpperCase()}</text>
+        <text x="${textX}" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8896b3">DIR: ${director} • GRID: ${gridId}</text>
         <!-- Right side details -->
         <text x="${gridWidth - 20}" y="34" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#ffb800">ASPECT RATIO ${ar}</text>
         <text x="${gridWidth - 20}" y="64" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#a0aec0">DATE: ${date}</text>
@@ -205,6 +208,25 @@ export async function generateContactSheet(
       left: padding,
       top: padding,
     });
+
+    if (hasLogo && h.studioLogo) {
+      const logoBuf = Buffer.isBuffer(h.studioLogo) ? h.studioLogo : Buffer.from(h.studioLogo);
+      const normalizedLogo = await sharp(logoBuf)
+        .resize({
+          width: 72,
+          height: 72,
+          fit: 'contain',
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        })
+        .png()
+        .toBuffer();
+
+      compositeItems.push({
+        input: normalizedLogo,
+        left: padding + 16,
+        top: padding + 19,
+      });
+    }
   }
 
   // Map annotations by slot

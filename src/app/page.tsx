@@ -144,15 +144,22 @@ async function readApiError(res: Response, fallback: string): Promise<string> {
   return `${fallback} (HTTP ${res.status})`;
 }
 
-/** Returns the studio's project ID, creating the first project when none exists yet. */
-async function ensureProjectId(): Promise<string> {
+interface ProjectInfo {
+  id: string;
+  title?: string;
+  studioBrand?: string | null;
+}
+
+/** Returns the studio's project info, creating the first project when none exists yet. */
+async function ensureProject(): Promise<ProjectInfo> {
   const listRes = await fetch("/api/projects");
   if (!listRes.ok) {
     throw new Error(await readApiError(listRes, "Could not load projects"));
   }
   const listJson = await listRes.json();
   if (Array.isArray(listJson.data) && listJson.data.length > 0) {
-    return listJson.data[0].id as string;
+    const first = listJson.data[0] as ProjectInfo;
+    return { id: first.id, title: first.title, studioBrand: first.studioBrand };
   }
 
   const createRes = await fetch("/api/projects", {
@@ -167,11 +174,13 @@ async function ensureProjectId(): Promise<string> {
     throw new Error(await readApiError(createRes, "Could not create a project"));
   }
   const createJson = await createRes.json();
-  return createJson.data.id as string;
+  const created = createJson.data as ProjectInfo;
+  return { id: created.id, title: created.title, studioBrand: created.studioBrand };
 }
 
 export default function StudioHomePage() {
   const [projectId, setProjectId] = useState<string>("");
+  const [projectMeta, setProjectMeta] = useState<{ title?: string; studioBrand?: string }>({});
   const [userPrompt, setUserPrompt] = useState(
     "Cinematic sci-fi explorer in textured hazard gear standing before an ancient humming monolith in a desolate obsidian canyon, anamorphic lens flares, volumetric fog, dramatic rim lighting"
   );
@@ -213,9 +222,15 @@ export default function StudioHomePage() {
   useEffect(() => {
     let cancelled = false;
 
-    ensureProjectId()
-      .then((id) => {
-        if (!cancelled) setProjectId(id);
+    ensureProject()
+      .then((info) => {
+        if (!cancelled) {
+          setProjectId(info.id);
+          setProjectMeta({
+            title: info.title,
+            studioBrand: info.studioBrand ?? undefined,
+          });
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) setErrorMessage(`Studio project unavailable: ${describeError(err)}`);
@@ -539,8 +554,13 @@ export default function StudioHomePage() {
     try {
       let activeProjectId = projectId;
       if (!activeProjectId) {
-        activeProjectId = await ensureProjectId();
-        setProjectId(activeProjectId);
+        const info = await ensureProject();
+        activeProjectId = info.id;
+        setProjectId(info.id);
+        setProjectMeta({
+          title: info.title,
+          studioBrand: info.studioBrand ?? undefined,
+        });
       }
 
       const isCustomPreset = workflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
@@ -1012,6 +1032,8 @@ export default function StudioHomePage() {
             slots={slots}
             tileAspectCss={tileAspectCss}
             editable={gridEditable}
+            projectTitle={projectMeta.title}
+            studioBrand={projectMeta.studioBrand}
             onLayoutChange={handleLayoutChange}
             onError={setErrorMessage}
             onBranch={handleBranch}
@@ -1085,9 +1107,13 @@ export default function StudioHomePage() {
         projectId={projectId}
         ensureProject={async () => {
           if (projectId) return projectId;
-          const id = await ensureProjectId();
-          setProjectId(id);
-          return id;
+          const info = await ensureProject();
+          setProjectId(info.id);
+          setProjectMeta({
+            title: info.title,
+            studioBrand: info.studioBrand ?? undefined,
+          });
+          return info.id;
         }}
         customPresets={customPresets}
         assetSelection={assetSelection}
