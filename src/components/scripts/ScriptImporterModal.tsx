@@ -20,7 +20,12 @@ import {
   CUSTOM_PRESET_PREFIX,
   CustomWorkflowPresetDto,
 } from "@/lib/grids/preset-catalog";
-import { toPreviewedBreakdown } from "@/lib/scripts/previewed-breakdown";
+import {
+  ScriptImportSettings,
+  breakdownSettingsKey,
+  buildScriptImportRequestBody,
+  isPreviewCurrent,
+} from "@/lib/scripts/script-import-request";
 
 const SAMPLE_SCRIPTS = {
   screenplay: `INT. OBSERVATORY LAB - NIGHT
@@ -158,7 +163,10 @@ export default function ScriptImporterModal({
   const [colorLut, setColorLut] = useState("Natural");
   const [customLutUrl, setCustomLutUrl] = useState("");
 
-  const [preview, setPreview] = useState<ScriptPlanOnlyResponse | null>(null);
+  const [previewResult, setPreviewResult] = useState<{
+    breakdown: ScriptPlanOnlyResponse;
+    settingsKey: string;
+  } | null>(null);
   const [selectedSceneIndexes, setSelectedSceneIndexes] = useState<number[]>([]);
   const [busyMode, setBusyMode] = useState<"preview" | "generate" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -169,7 +177,7 @@ export default function ScriptImporterModal({
   const trimmedLength = scriptText.trim().length;
 
   const invalidatePreview = () => {
-    setPreview(null);
+    setPreviewResult(null);
     setSelectedSceneIndexes([]);
   };
 
@@ -179,32 +187,22 @@ export default function ScriptImporterModal({
       ? "narrative_storyboard"
       : workflowPreset;
 
-  const buildRequestBody = (activeProjectId: string, planOnly: boolean) => {
-    const isCustom = resolvedWorkflowPreset.startsWith(CUSTOM_PRESET_PREFIX);
-    const trimmedCustomLutUrl = customLutUrl.trim();
-    const body: Record<string, unknown> = {
-      projectId: activeProjectId,
-      scriptText,
-      scriptFormat,
-      maxGrids,
-      workflowPreset: isCustom ? "custom" : resolvedWorkflowPreset,
-      ...(isCustom ? { customPresetId: resolvedWorkflowPreset.slice(CUSTOM_PRESET_PREFIX.length) } : {}),
-      aspectRatio,
-      colorLut,
-      ...(trimmedCustomLutUrl ? { customLutUrl: trimmedCustomLutUrl } : {}),
-      planOnly,
-      ...(assetSelection.length > 0 ? { assetLockerTokens: assetSelection } : {}),
-    };
-
-    // Send the previewed breakdown back so the server generates exactly the scenes shown here
-    // instead of running a second, independent LLM breakdown.
-    if (!planOnly && preview && selectedSceneIndexes.length > 0) {
-      body.selectedSceneIndexes = [...selectedSceneIndexes].sort((a, b) => a - b);
-      body.previewedBreakdown = toPreviewedBreakdown(preview);
-    }
-
-    return body;
+  const settings: ScriptImportSettings = {
+    scriptText,
+    scriptFormat,
+    maxGrids,
+    workflowPreset: resolvedWorkflowPreset,
+    aspectRatio,
+    colorLut,
+    customLutUrl,
+    assetSelection,
   };
+
+  // A preview is tied to the settings its breakdown was built from. Once the preset, aspect ratio,
+  // color LUT or Asset Locker selection differ, it is hidden and no longer sent with Generate.
+  const previewState = previewResult ? { ...previewResult, selectedSceneIndexes } : null;
+  const preview = isPreviewCurrent(previewState, settings) ? previewState.breakdown : null;
+  const previewIsStale = previewResult !== null && preview === null;
 
   const handlePreview = async () => {
     if (isBusy) return;
@@ -220,13 +218,13 @@ export default function ScriptImporterModal({
       const res = await fetch("/api/scripts/parse-to-grids", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildRequestBody(activeProjectId, true)),
+        body: JSON.stringify(buildScriptImportRequestBody(activeProjectId, settings, true, null)),
       });
       if (!res.ok) {
         throw new Error(await readApiError(res, "Could not preview script breakdown"));
       }
       const data = (await res.json()) as ScriptPlanOnlyResponse;
-      setPreview(data);
+      setPreviewResult({ breakdown: data, settingsKey: breakdownSettingsKey(settings) });
       setSelectedSceneIndexes(data.scenes.map((scene) => scene.scene_index));
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -253,7 +251,7 @@ export default function ScriptImporterModal({
       const res = await fetch("/api/scripts/parse-to-grids", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildRequestBody(activeProjectId, false)),
+        body: JSON.stringify(buildScriptImportRequestBody(activeProjectId, settings, false, previewState)),
       });
       if (!res.ok) {
         throw new Error(await readApiError(res, "Could not generate script grids"));
@@ -510,6 +508,19 @@ export default function ScriptImporterModal({
             >
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {previewIsStale && (
+            <div
+              data-testid="script-preview-stale"
+              className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 flex items-center gap-2"
+            >
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+              <span>
+                The breakdown settings changed since the last preview. Preview again to pick scenes, or generate
+                every scene with the current settings.
+              </span>
             </div>
           )}
 

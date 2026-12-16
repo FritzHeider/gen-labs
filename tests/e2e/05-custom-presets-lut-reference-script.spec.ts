@@ -434,6 +434,9 @@ test.describe("GridForge Studio V2 — Prompt Starters, Custom Preset Builder, .
       const previewRes = await previewResponse;
       expect(previewRes.status()).toBe(200);
       const previewJson = (await previewRes.json()) as {
+        scriptTitle: string;
+        detectedFormat: string;
+        globalContinuity: Record<string, string>;
         scenes: Array<{ scene_index: number; scene_title: string; beats: unknown[] }>;
       };
       expect(previewJson.scenes.length).toBeGreaterThanOrEqual(2);
@@ -455,6 +458,19 @@ test.describe("GridForge Studio V2 — Prompt Starters, Custom Preset Builder, .
       await page.getByTestId(`script-scene-checkbox-${dropped.scene_index}`).uncheck();
       await expect(page.getByTestId("script-generate-btn")).toContainText(`Generate Sequential Grids (${kept.length})`);
 
+      // The breakdown was built for 16:9; under another aspect ratio the preview is withdrawn, and
+      // it returns with its scene selection once the previewed settings are restored
+      await expect(page.getByTestId("script-preview-stale")).toHaveCount(0);
+      await page.getByTestId("script-aspect-select").selectOption("9:16");
+      await expect(page.getByTestId("script-preview-results")).toHaveCount(0);
+      await expect(page.getByTestId("script-preview-stale")).toBeVisible();
+      await expect(page.getByTestId("script-generate-btn")).toHaveText("Generate Sequential Grids");
+      await page.getByTestId("script-aspect-select").selectOption("16:9");
+      await expect(page.getByTestId("script-preview-stale")).toHaveCount(0);
+      await expect(page.getByTestId("script-preview-results")).toBeVisible();
+      await expect(page.getByTestId(`script-scene-checkbox-${dropped.scene_index}`)).not.toBeChecked();
+      await expect(page.getByTestId("script-generate-btn")).toContainText(`Generate Sequential Grids (${kept.length})`);
+
       // --- Generate ---
       const generateRequest = page.waitForRequest(
         (req) => req.url().includes("/api/scripts/parse-to-grids") && req.method() === "POST"
@@ -469,6 +485,13 @@ test.describe("GridForge Studio V2 — Prompt Starters, Custom Preset Builder, .
         workflowPreset: "custom",
         customPresetId: presetId,
         selectedSceneIndexes: kept.map((scene) => scene.scene_index),
+      });
+      // The previewed breakdown travels back, so the server does not run a second, independent one
+      expect(generateBody.previewedBreakdown).toEqual({
+        script_title: previewJson.scriptTitle,
+        detected_format: previewJson.detectedFormat,
+        global_continuity: previewJson.globalContinuity,
+        scenes: previewJson.scenes,
       });
       expect(decodeDataUrlText(String(generateBody.customLutUrl))).toBe(VALID_CUBE_LUT);
       const generateRes = await generateResponse;
